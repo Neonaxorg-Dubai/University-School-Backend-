@@ -1,0 +1,19 @@
+{
+  "_about": "Fixed fittings that the detector mistakes for belongings (abandoned.py, ZAYED 2026-11-14). An unattended-object episode resting on one of these boxes (IoU >= 0.3, frame pixels of the 2592x1944 main stream) alerts only if the detector was at least ABANDON_FIXTURE_MIN_CONFIDENCE (0.50) sure of it at some point, so a real laptop put on the spot still alerts. Boxes are per camera position: re-check them whenever a camera is moved or re-aimed. Read at inference start.",
+  "cameras": {
+    "camera_02": [
+      {
+        "bbox": [1189, 1222, 1335, 1329],
+        "what": "floor power-outlet cover in the aisle (C102)",
+        "evidence": "'laptop' 0.25-0.37; 5 alarms on 2026-11-11/12/13, incl. ZEV-CD1D1CF716A349FF and ZEV-3EF56CFAA468487C after 3.8-4.1 h of empty room; production engine at 960 on the clip: peak 0.22 under IR, none with the lights on"
+      }
+    ],
+    "camera_03": [
+      {
+        "bbox": [263, 293, 323, 329],
+        "what": "small fitting on the teacher's desk, front-left (C102)",
+        "evidence": "'laptop' 0.25-0.32; 12 alarms on 2026-11-11/12/13, incl. ZEV-1FBB6BF75CBB42C5 60 s after the class left; production engine at 960 on the clip: peak 0.24"
+      }
+    ]
+  }
+}

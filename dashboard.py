@@ -172,6 +172,7 @@ class CameraConfig:
         object_classes=None,
         classroom=None,
         placement=None,
+        unattended_alert_seconds=None,
     ):
         # ZAYED: which classroom this camera watches (id, capacity, floor plan, use cases) and
         # how it is placed (MediaMTX path, floor-plan homography) - from the backend.
@@ -202,6 +203,9 @@ class CameraConfig:
         self.detection_confidence = detection_confidence
         self.intrusion_interval = intrusion_interval
         self.loitering_interval = loitering_interval
+        # ZAYED 2026-11-15: seconds the whole classroom must be empty before a left object alerts
+        # (camera detail page). None: the dashboard predates the setting - abandoned.py's default.
+        self.unattended_alert_seconds = unattended_alert_seconds
 
     def enabled_features(self):
         """Feature names switched on in the dashboard."""
@@ -297,6 +301,9 @@ def _parse(payload):
                 object_classes=(entry.get("objects") or {}).get("classes") or [],
                 classroom=entry.get("classroom") or {},
                 placement=entry.get("placement") or {},
+                unattended_alert_seconds=_float_or(
+                    (entry.get("unattended") or {}).get("alert_after_seconds"), None, 10.0, 3600.0,
+                ),
             )
         )
 

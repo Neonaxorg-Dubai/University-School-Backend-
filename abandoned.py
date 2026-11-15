@@ -74,6 +74,43 @@ when they leave, raises it again. Before the alert the original rule stands: a p
 object holds its clock (after PREALERT_ATTEND_SECONDS of attendance, default 0 = immediately).
 There is no global cooldown: a different object, or this one after its episode has resolved, alerts.
 
+ZAYED: FIXED FITTINGS AND NIGHT GHOSTS  (2026-11-14)
+----------------------------------------------------
+With the empty-room rule live, every alert C102 still raised was a permanent part of the room:
+  * camera_02: a floor power-outlet cover in the aisle, called "laptop" at 0.25-0.37 under the night
+    IR (and not at all with the lights on) - alarmed at 22:03 and 21:55 / 22:12 Dubai after the room
+    had been empty for 3.8-4.1 h, detected for 9 s of 60-313 s;
+  * camera_03: a small fitting on the teacher's desk, "laptop" at 0.25-0.32 - 12 alarms on 3 days,
+    one of them 60 s after the class left (2026-11-13 15:41 Dubai).
+Measured on the evidence clips with the production engine at 960: those fittings peak at 0.22-0.24;
+the real laptops of the same days score 0.55-0.91 on every frame. A confidence floor is NOT the
+fix: real bags and phones were detected at 0.25-0.39 too. Three rules, each from one of the causes:
+  * seen while empty - once the room is empty nothing can hide an object, so it must actually be
+    detected for MIN_OBSERVED_FRACTION of the empty time it has existed. The older check compared the
+    detected time with the MINIMUM dwell (0.3 x 30 s = 9 s), so a 313 s episode seen for 9 s passed;
+  * arrival - nothing can be left behind in an empty room: an episode FIRST seen after the view had
+    already been empty for ARRIVAL_GRACE_SECONDS never alerts (the outlet cover "appears" when the IR
+    switches on). An object left by the last person out is already there when they go;
+  * fixtures - a listed fixed fitting (unattended_fixtures.json, per camera, pixel boxes) alerts only if
+    the detector was at least FIXTURE_MIN_CONFIDENCE sure at some point: a real laptop put on that spot
+    still alerts, the fitting does not.
+The first two apply with REQUIRE_EMPTY_VIEW (they are about the empty room); the fixture rule always.
+
+ZAYED: NOBODY IN THE CLASSROOM, AND THE OPERATOR SETS HOW LONG  (2026-11-15)
+-----------------------------------------------------------------------------
+"Empty" is the whole CLASSROOM, not one camera's view (owner decision): every camera placed in the
+camera's classroom (camera_rooms, from the dashboard placement) must see nobody. One camera seeing
+no one while a student sits in another camera's corner is not an empty room. A camera of the room
+that has sent no frame for ROOM_STALE_SECONDS, or does not detect people, means the room cannot be
+called empty: its objects are held ("classroom_not_fully_watched", logged once per episode) rather
+than alerted on a guess. Who is in view is recorded for every camera, armed or not. A camera placed
+in no classroom is a room of its own - the 2026-11-13 per-camera behaviour.
+
+How long the room must be empty is set per camera on the camera detail page, under the "Abandoned
+Object" switch ("unattended.alert_after_seconds" in /api/ai/cameras/, 10-3600 s, default 60) and is
+refreshed live with the rest of the camera configuration; ABANDON_EMPTY_VIEW_SECONDS is only the
+fallback for a dashboard that does not send it. The 30 s dwell never exceeds that time.
+
 Env overrides (all validated against the 2026-09-30 C101 recordings - see
 docs/ZAYED_UNATTENDED_OBJECT.md):
   ABANDON_DWELL_SECONDS            unattended-stationary time before alert          (default 30)
@@ -104,10 +141,16 @@ docs/ZAYED_UNATTENDED_OBJECT.md):
   ABANDON_MIN_OBSERVED_FRACTION    share of the dwell the object must actually be DETECTED (0.3)
   ABANDON_REQUIRE_EMPTY_VIEW       1 = alert only once nobody is in the camera's view (default 1,
                                    ZAYED 2026-11-13: left behind, not stepped away)
-  ABANDON_EMPTY_VIEW_SECONDS       how long the view must have been empty            (default 60)
-  ABANDON_OBJECT_CONFIDENCE        detector confidence a candidate bag needs (default 0.25)
+  ABANDON_EMPTY_VIEW_SECONDS       how long the classroom must have been empty when the dashboard
+                                   sends no per-camera time (default 60)
+  ABANDON_ARRIVAL_GRACE_SECONDS    an object first seen after the view had been empty this long is
+                                   part of the room, not left behind (default 120, ZAYED 2026-11-14)
+  ABANDON_FIXTURES_FILE            fixed fittings per camera (default unattended_fixtures.json here)
+  ABANDON_FIXTURE_MIN_CONFIDENCE   peak confidence an object on a listed fixture needs (default 0.50)
+  ABANDON_OBJECT_CONFIDENCE       detector confidence a candidate bag needs (default 0.25)
 """
 import itertools
+import json
 import math
 import os
 import random
@@ -139,6 +182,11 @@ REQUIRE_OWNERLESS = os.getenv("ABANDON_REQUIRE_OWNERLESS", "1") == "1"
 #: before. Set ABANDON_REQUIRE_EMPTY_VIEW=0 to restore the previous rule exactly.
 REQUIRE_EMPTY_VIEW = os.getenv("ABANDON_REQUIRE_EMPTY_VIEW", "1") == "1"
 EMPTY_VIEW_SECONDS = _env_float("ABANDON_EMPTY_VIEW_SECONDS", 60)
+# ZAYED 2026-11-14: fixed fittings and night ghosts - see the module docstring.
+ARRIVAL_GRACE_SECONDS = _env_float("ABANDON_ARRIVAL_GRACE_SECONDS", 120)
+FIXTURE_MIN_CONFIDENCE = _env_float("ABANDON_FIXTURE_MIN_CONFIDENCE", 0.50)
+FIXTURES_FILE = os.getenv("ABANDON_FIXTURES_FILE") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "unattended_fixtures.json")
 GRACE_SECONDS = _env_float("ABANDON_OWNER_GRACE_SECONDS", 2.0)
 PREALERT_ATTEND_SECONDS = _env_float("ABANDON_PREALERT_ATTEND_SECONDS", 0.0)
 ATTENDED_RESOLVE_SECONDS = _env_float("ABANDON_ATTENDED_RESOLVE_SECONDS", 300.0)
@@ -246,6 +294,19 @@ ACTIVE_FRESH_SECONDS = 5.0
 # Kept for callers of the Dubai name.
 STATE_MAX_AGE_SECONDS = RESOLVED_RETENTION_SECONDS
 
+#: An episode whose resting box overlaps a listed fixture this much is on that fixture.
+FIXTURE_IOU = 0.3
+
+#: Why an episode that has done its dwell is still not alerted (ZAYED 2026-11-14).
+HELD_FIXTURE, HELD_ARRIVED_EMPTY, HELD_RARELY_SEEN = "fixture", "appeared_in_empty_room", "rarely_seen_while_empty"
+#: ZAYED 2026-11-15: a camera of the classroom is not reporting, or does not look for people, so the
+#: room cannot be called empty.
+HELD_ROOM_UNWATCHED = "classroom_not_fully_watched"
+
+#: A camera of the classroom whose last frame is older than this cannot vouch that its part of the
+#: room is empty (a stalled or offline stream).
+ROOM_STALE_SECONDS = 10.0
+
 OBSERVED, CANDIDATE, UNATTENDED, ALERTED, RESOLVED = "OBSERVED", "CANDIDATE", "UNATTENDED", "ALERTED", "RESOLVED"
 REMOVED, MOVED, ATTENDED, EXPIRED = "removed", "moved", "attended", "expired"
 
@@ -282,6 +343,46 @@ def _iou(a, b):
     inter = ix * iy
     union = _area(a) + _area(b) - inter
     return inter / union if union > 0 else 0.0
+
+
+def load_fixtures(path=None, log=print):
+    """{camera_id: [[x1, y1, x2, y2], ...]} - the fixed fittings of each camera's view, from a JSON
+    file {"cameras": {"camera_02": [{"bbox": [x1, y1, x2, y2], ...}, ...]}} in frame pixels. No file
+    means no fixtures. A malformed file or entry is refused with a log line, never guessed at."""
+    path = path or FIXTURES_FILE
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cameras = json.load(fh).get("cameras") or {}
+        items = list(cameras.items())
+    except (OSError, ValueError, AttributeError) as exc:
+        log(f"[UNATTENDED] ignoring the fixtures file {path}: {type(exc).__name__}: {exc}")
+        return {}
+    fixtures = {}
+    for camera_id, entries in items:
+        for entry in entries if isinstance(entries, list) else [entries]:
+            box = entry.get("bbox") if isinstance(entry, dict) else entry
+            try:
+                x1, y1, x2, y2 = (float(v) for v in box)
+            except (TypeError, ValueError):
+                x1 = y1 = x2 = y2 = 0.0
+            if x2 > x1 and y2 > y1:
+                fixtures.setdefault(str(camera_id), []).append([x1, y1, x2, y2])
+            else:
+                log(f"[UNATTENDED] ignoring fixture {entry!r} of {camera_id}: not a box [x1, y1, x2, y2]")
+    return fixtures
+
+
+FIXTURES = load_fixtures()
+
+
+def fixture_at(camera_id, bbox):
+    """The listed fixture this box lies on, or None."""
+    for box in FIXTURES.get(camera_id, ()):
+        if _iou(bbox, box) >= FIXTURE_IOU:
+            return box
+    return None
 
 
 def _dedupe(object_tracks):
@@ -329,13 +430,20 @@ class AbandonedObjectDetector:
     restart. Every camera is independent: no episode is ever shared between cameras.
     """
 
-    def __init__(self, camera_features, dwell_seconds=DWELL_SECONDS):
+    def __init__(self, camera_features, dwell_seconds=DWELL_SECONDS, log=print):
         self.dwell = dwell_seconds
+        self._log = log
+        self.held = {HELD_FIXTURE: 0, HELD_ARRIVED_EMPTY: 0, HELD_RARELY_SEEN: 0,   # episodes held, by reason
+                     HELD_ROOM_UNWATCHED: 0}
+        self._rooms = {}                     # camera_id -> classroom_id (ZAYED 2026-11-15); absent = alone
+        self._person_cameras = None          # cameras that detect people; None = every camera
+        self._alert_after = {}               # camera_id -> seconds the room must be empty (dashboard)
         self._features = camera_features
         self._episodes = {}                  # episode_id -> episode dict (live + recently resolved)
         self._track_episode = {}             # (camera_id, track_id) -> episode_id
         self._resolutions = []               # resolved ALERTED episodes awaiting drain_resolutions()
         self._last_update = {}               # camera_id -> time of its previous update()
+        self._frame_gap = {}                 # camera_id -> the interval this update() covers
         self._empty_since = {}               # camera_id -> start of the current no-person run
         self._counter = itertools.count(1)
         self._now = 0.0
@@ -348,8 +456,24 @@ class AbandonedObjectDetector:
     def cameras_enabled(self):
         return [cid for cid in self._features if self.enabled_for(cid)]
 
-    def update_config(self, camera_features):
+    def update_config(self, camera_features, camera_rooms=None, person_cameras=None, alert_after=None):
+        """camera_rooms   {camera_id: classroom_id}: the cameras that together watch one classroom;
+                          a camera in none is a room of its own.
+        person_cameras    the cameras that detect people (a camera that does not cannot say its part
+                          of the room is empty); None leaves it unchanged, initially every camera.
+        alert_after       {camera_id: seconds} the classroom must be empty before that camera's left
+                          object alerts (camera detail page); absent = EMPTY_VIEW_SECONDS."""
         self._features = camera_features
+        if camera_rooms is not None:
+            self._rooms = {c: r for c, r in camera_rooms.items() if r}
+        if person_cameras is not None:
+            self._person_cameras = set(person_cameras)
+        if alert_after is not None:
+            self._alert_after = {c: float(v) for c, v in alert_after.items() if v}
+
+    def alert_after_seconds(self, camera_id):
+        """How long the classroom must be empty before this camera's left object alerts."""
+        return self._alert_after.get(camera_id) or EMPTY_VIEW_SECONDS
 
     def forget_camera(self, camera_id):
         """Drop all state for a camera that stopped being inferred (its open alerts stay open in the
@@ -360,6 +484,7 @@ class AbandonedObjectDetector:
             del self._track_episode[key]
         self._resolutions = [r for r in self._resolutions if r[0].camera_id != camera_id]
         self._last_update.pop(camera_id, None)
+        self._frame_gap.pop(camera_id, None)
         self._empty_since.pop(camera_id, None)
 
     # ------------------------------------------------------------------ queries
@@ -401,17 +526,20 @@ class AbandonedObjectDetector:
 
         Returns [] when the camera's abandoned_object flag is off.
         """
-        if not self.enabled_for(camera_id):
-            return []
         now = time.monotonic() if now is None else float(now)
-        self._now = now
+        # Who is in view is kept for EVERY camera, armed or not: a classroom is empty only when all
+        # of its cameras see nobody (ZAYED 2026-11-15).
         previous = self._last_update.get(camera_id)
         frame_gap = min(max(now - previous, 0.0), MAX_FRAME_GAP_SECONDS) if previous is not None else 0.0
         self._last_update[camera_id] = now
+        self._frame_gap[camera_id] = frame_gap
         if person_boxes:
             self._empty_since[camera_id] = None
         elif self._empty_since.get(camera_id) is None:
             self._empty_since[camera_id] = now
+        if not self.enabled_for(camera_id):
+            return []
+        self._now = now
         prox_radius = PROXIMITY_FRAC * (math.hypot(frame_width, frame_height) or 1.0)
 
         fired, claimed = [], {}
@@ -483,6 +611,12 @@ class AbandonedObjectDetector:
             "grace_started_at": None, "unattended_since": None, "alerted_at": None, "resolved_at": None,
             "attended_since": None, "last_near": None, "move_since": None, "unseen_in_view": 0.0,
             "unseen_total": 0.0,
+            # ZAYED 2026-11-14: the strongest the detector has been about it; how long the view had been
+            # empty when it was first seen (None: someone was in view); detected time in the current
+            # empty run of the view, and which run that is (its start).
+            "peak_confidence": float(getattr(obj, "confidence", 0.0) or 0.0),
+            "born_empty_seconds": self.empty_view_seconds(camera_id, now),
+            "observed_empty": 0.0, "empty_run": None, "held": None,
         }
         self._episodes[episode_id] = episode
         return episode
@@ -497,6 +631,7 @@ class AbandonedObjectDetector:
         previous_seen = ep["last_seen"]
         ep.update(track_id=obj.track_id, bbox=list(obj.bbox), last_seen=now, unseen_in_view=0.0, unseen_total=0.0,
                   confidence=float(getattr(obj, "confidence", 0.0) or 0.0))
+        ep["peak_confidence"] = max(ep["peak_confidence"], ep["confidence"])
         name = getattr(obj, "class_name", str(obj.class_id))
         ep["class_votes"][name] = ep["class_votes"].get(name, 0) + 1
         if ep["class_votes"][name] >= ep["class_votes"].get(ep["class_name"], 0):
@@ -536,7 +671,15 @@ class AbandonedObjectDetector:
             ep["grace_started_at"] = now
             ep["state"] = CANDIDATE
         else:
-            ep["observed_seconds"] += min(max(now - previous_seen, 0.0), OBSERVATION_CREDIT_CAP_SECONDS)
+            credit = min(max(now - previous_seen, 0.0), OBSERVATION_CREDIT_CAP_SECONDS)
+            ep["observed_seconds"] += credit
+            since, _why = self.room_empty_since(ep["camera_id"], now)
+            if since is not None:
+                if ep["empty_run"] != since:             # a new empty run: count from its start
+                    ep["empty_run"], ep["observed_empty"] = since, 0.0
+                # Only the frame it was detected in - not the capped 0.5 s above, which lets a box seen
+                # twice a second count as seen throughout: in an empty room nothing hides an object.
+                ep["observed_empty"] += self._frame_gap.get(ep["camera_id"], 0.0)
         if now - ep["grace_started_at"] < GRACE_SECONDS:
             return ep, None
 
@@ -546,20 +689,74 @@ class AbandonedObjectDetector:
             ep["unattended_since"] = ep["grace_started_at"] + GRACE_SECONDS
             ep["state"] = UNATTENDED
         dwell = now - ep["unattended_since"]
-        if dwell >= self.dwell and ep["observed_seconds"] >= MIN_OBSERVED_FRACTION * self.dwell:
+        required = self.alert_after_seconds(ep["camera_id"])
+        needed_dwell = min(self.dwell, required) if REQUIRE_EMPTY_VIEW else self.dwell
+        if dwell >= needed_dwell and ep["observed_seconds"] >= MIN_OBSERVED_FRACTION * needed_dwell:
             empty_for = self.empty_view_seconds(ep["camera_id"], now)
-            if REQUIRE_EMPTY_VIEW and (empty_for is None or empty_for < EMPTY_VIEW_SECONDS):
-                return ep, None                  # left during class: wait until the room is empty
+            held = None
+            if REQUIRE_EMPTY_VIEW and empty_for is None:
+                _since, why = self.room_empty_since(ep["camera_id"], now)
+                if why == "occupied":
+                    return ep, None              # someone is in the classroom: not left behind (yet)
+                held = HELD_ROOM_UNWATCHED       # a camera of the room is offline or blind to people
+            elif REQUIRE_EMPTY_VIEW and empty_for < required:
+                return ep, None                  # the classroom has not been empty long enough
+            held = held or self._held(ep, now)
+            if held is not None:
+                if ep["held"] != held:
+                    ep["held"] = held
+                    self.held[held] += 1
+                    self._log(f"[UNATTENDED] {ep['camera_id']} {ep['class_name']} episode={ep['episode_id']} "
+                              f"held: {held} (peak {ep['peak_confidence']:.2f}, seen {ep['observed_seconds']:.1f}s "
+                              f"of {dwell:.1f}s, room empty at first sight: {ep['born_empty_seconds']})")
+                return ep, None
             ep["state"], ep["alerted_at"] = ALERTED, now
             meta = self._alert_metadata(ep, obj, dwell, cx, cy)
             if REQUIRE_EMPTY_VIEW:
                 meta["empty_view_seconds"] = round(empty_for, 1)
+                meta["alert_after_seconds"] = round(required, 1)
+                meta["classroom_id"] = self._rooms.get(ep["camera_id"])
+                meta["observed_while_empty_seconds"] = round(ep["observed_empty"], 1)
             return ep, (obj, meta)
         return ep, None
 
+    def _held(self, ep, now):
+        """Why this episode, its dwell done, is not something left behind - or None. ZAYED 2026-11-14."""
+        if ep["peak_confidence"] < FIXTURE_MIN_CONFIDENCE and fixture_at(ep["camera_id"], ep["anchor_bbox"]):
+            return HELD_FIXTURE                  # a fixed fitting of the room, never confidently anything else
+        if not REQUIRE_EMPTY_VIEW:
+            return None
+        born = ep["born_empty_seconds"]
+        if born is not None and born >= ARRIVAL_GRACE_SECONDS:
+            return HELD_ARRIVED_EMPTY            # nobody was there to leave it
+        since, _why = self.room_empty_since(ep["camera_id"], now)
+        seen = ep["observed_empty"] if ep["empty_run"] == since else 0.0
+        if seen < MIN_OBSERVED_FRACTION * (now - max(since, ep["first_seen"])):
+            return HELD_RARELY_SEEN              # nothing hides it in an empty room: a flicker, not an object
+        return None
+
+    def room_empty_since(self, camera_id, now):
+        """(start of the current run in which NOBODY was seen in this camera's classroom, None) - or
+        (None, why): "occupied" when someone is in view, "offline:<cam>" / "blind:<cam>" when a camera
+        of the classroom is not reporting / does not detect people, so emptiness cannot be known.
+        A camera placed in no classroom is a room of its own (ZAYED 2026-11-15)."""
+        room = self._rooms.get(camera_id)
+        members = [c for c, r in self._rooms.items() if r == room] if room is not None else [camera_id]
+        for cam in members:                       # a stale camera's last state means nothing
+            seen = self._last_update.get(cam)
+            if seen is None or now - seen > ROOM_STALE_SECONDS:
+                return None, f"offline:{cam}"
+        watching = [c for c in members if self._person_cameras is None or c in self._person_cameras]
+        if any(self._empty_since.get(c) is None for c in watching):
+            return None, "occupied"
+        if len(watching) < len(members):
+            return None, f"blind:{sorted(set(members) - set(watching))[0]}"
+        return max(self._empty_since[c] for c in members), None
+
     def empty_view_seconds(self, camera_id, now):
-        """How long this camera has seen no person at all, or None while someone is in view."""
-        since = self._empty_since.get(camera_id)
+        """How long NOBODY has been seen in this camera's classroom, or None (someone is there, or a
+        camera of the classroom cannot tell)."""
+        since, _why = self.room_empty_since(camera_id, now)
         return None if since is None else max(0.0, now - since)
 
     # ------------------------------------------------------------------ one undetected object
@@ -616,6 +813,7 @@ class AbandonedObjectDetector:
     def _alert_metadata(self, ep, obj, dwell, cx, cy):
         return dict(self._episode_metadata(ep), episode_state="alerted", unattended=True,
                     dwell_seconds=round(dwell, 1), observed_seconds=round(ep["observed_seconds"], 1),
+                    peak_confidence=round(ep["peak_confidence"], 3),
                     seen_for_seconds=round(ep["last_seen"] - ep["first_seen"], 1), position=[int(cx), int(cy)])
 
     def _resolution_metadata(self, ep, reason, now):

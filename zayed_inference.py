@@ -342,6 +342,13 @@ def refresh_analytics():
                                                 for c in camera_configs
                                                 if c.features.get(object_logger.OBJECT_DETECTION_FEATURE)})
     occupancy_instance.configure(camera_configs)
+    # ZAYED 2026-11-15: an unattended object alerts once nobody is in its whole CLASSROOM (every
+    # camera placed there), for the time set under the switch on the camera page.
+    abandoned_detector.update_config(
+        camera_features={c.camera_id: c.features for c in camera_configs},
+        camera_rooms={c.camera_id: (c.classroom or {}).get("classroom_id") for c in camera_configs},
+        person_cameras=[cid for cid, classes in camera_classes.items() if PERSON_CLASSES <= classes],
+        alert_after={c.camera_id: getattr(c, "unattended_alert_seconds", None) for c in camera_configs})
     phone_detector.set_enabled_cameras(_armed(phone_use.PHONE_FEATURE))
     sleeping_adapter.set_enabled_cameras(_armed(sleeping.SLEEP_FEATURE))
     evacuation_monitor.configure(camera_configs)
