@@ -173,7 +173,11 @@ class ClassroomOccupancy:
                 continue
             pct = round(100.0 * occ / capacity, 1) if capacity else None
             last = self._last_event.get(cid)
-            if last is None or (abs(occ - last[1]) >= OCCUPANCY_EVENT_DELTA and now - last[0] >= OCCUPANCY_EVENT_MIN_SECONDS):
+            if last is None and occ == 0:
+                # ZAYED 2026-11-15: the first reading of a run is the baseline. An empty room at
+                # start-up is not a change; it logged "0 people" on every inference restart.
+                self._last_event[cid] = (now, occ)
+            elif last is None or (abs(occ - last[1]) >= OCCUPANCY_EVENT_DELTA and now - last[0] >= OCCUPANCY_EVENT_MIN_SECONDS):
                 self._last_event[cid] = (now, occ)
                 out.append(("OCCUPANCY_UPDATED", cid, {"occupancy": occ, "capacity": capacity, "occupancy_pct": pct,
                                                         "method": row["method"], "per_camera": row["per_camera"]}))

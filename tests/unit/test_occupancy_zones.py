@@ -192,5 +192,31 @@ class CrowdZoneTests(unittest.TestCase):
                          "FALL_DETECTED", "the other mappings are unchanged")
 
 
+class StartupBaselineTests(unittest.TestCase):
+    """ZAYED 2026-11-15: every inference restart logged "Occupancy Updated - 0 people" for an empty
+    room (2026-11-15 08:36Z and 17:57Z, one minute after each restart). The first reading of a run
+    is the baseline; a change from it is what gets logged."""
+
+    def updates(self, occ, frames, t):
+        for camera_id, tracks in frames.items():
+            occ.observe(camera_id, tracks, t, W, H)
+        return [meta["occupancy"] for kind, _, meta in occ.decisions(t) if kind == "OCCUPANCY_UPDATED"]
+
+    def test_an_empty_room_at_start_up_logs_nothing(self):
+        occ = c101()
+        self.assertEqual(self.updates(occ, {"camera_01": [], "camera_02": []}, 0.0), [])
+        [row] = occ.snapshot(0.0)
+        self.assertEqual(row["occupancy"], 0, "a real 0 reading, not an unknown one")
+
+    def test_the_first_people_after_an_empty_start_are_logged(self):
+        occ = c101()
+        self.updates(occ, {"camera_01": [], "camera_02": []}, 0.0)
+        self.assertEqual(self.updates(occ, {"camera_01": people(4), "camera_02": []}, 120.0), [4])
+
+    def test_a_room_already_occupied_at_start_up_is_still_logged(self):
+        occ = c101()
+        self.assertEqual(self.updates(occ, {"camera_01": people(5), "camera_02": []}, 0.0), [5])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
