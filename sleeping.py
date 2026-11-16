@@ -10,7 +10,7 @@ tracks by IoU. Nothing here runs on the inference thread except a time check and
 One sample is HEAD-DOWN when, from COCO-17 keypoints:
   * both shoulders are confident (>= KPT_CONF) and at least MIN_SHOULDER_PX apart, and
   * the highest confident head point (nose / eyes / ears) rises less than HEAD_DROP_RATIO
-    shoulder-widths above the shoulder line (upright, the head sits ~0.5-0.9 widths above it,
+    (0: at or below) shoulder-widths above the shoulder line (upright, the head sits ~0.5-0.9 widths above it,
     less on a steep ceiling camera), or - no head point confident, the face buried in the arms -
     the top of the person's box rises less than that above the shoulders.
 A track is SLEEPING when, over the last SLEEP_SECONDS, at least SLEEP_MIN_SAMPLES samples could
@@ -33,28 +33,29 @@ SLEEP_FEATURE = "sleeping_detection"
 EVENT_TYPE = "SLEEPING_DETECTED"
 
 SLEEP_SAMPLE_SECONDS = float(os.getenv("SLEEP_SAMPLE_SECONDS", "2.0"))
+# ZAYED 2026-11-16 - "a cleaner wiping a desk is not asleep". These four defaults are the strictest
+# set ever measured, not a guess. The 6-Oct demo values (20 s, head-drop 0.25, rise 0.35, still 0.50)
+# were live and raised a SLEEPING alarm on a standing cleaner (cam02 18:42 Dubai): his head stayed
+# 0.18-0.31 shoulder-widths ABOVE the shoulder line, he was bent for under 20 s and moved 0.345.
+# Re-scored on the 2.5 camera-hours of C102 class footage from 2026-11-14 (60,187 logged samples,
+# 81 reviewed false alarms, 0 sleepers):
+#     demo values          82 alarms        60 s, drop .25,  still .15   33
+#     demo + still .15     78               60 s, drop 0.00, still .20    6  <- these defaults
+# The 6 left are students typing, on a phone or writing with the head bowed BELOW the shoulders:
+# head height cannot tell those from sleep at this camera angle - see the report.
+# Cost: a doze shorter than ~55 s is never reported.
 SLEEP_SECONDS = float(os.getenv("SLEEP_SECONDS", "60"))
 SLEEP_MIN_SAMPLES = int(os.getenv("SLEEP_MIN_SAMPLES", "10"))
 HEAD_DOWN_FRACTION = float(os.getenv("SLEEP_HEAD_DOWN_FRACTION", "0.8"))
-# HEAD_DROP_RATIO: head must rise LESS than this many reference-widths above
-# the shoulder line to count as HEAD-DOWN.
-# Calibrated from debug logs on overhead CCTV:
-#   sleeping frames → rise = 0.36–0.73   (single-shoulder bbox scale)
-#   upright frames  → rise = 0.75–0.95   (both-shoulder inter-distance scale)
-# Threshold of 0.72 sits cleanly in the gap between the two clusters.
-#
-# FOR DESK-LEVEL CAMERAS (not overhead): normal sitting gives rise=0.5-0.7,
-# real sleep gives rise=0.3 down to NEGATIVE (head below shoulders).
-# Lowered to 0.35 to require head near/below shoulder level.
-HEAD_DROP_RATIO = float(os.getenv("SLEEP_HEAD_DROP_RATIO", "0.35"))
-# Minimum rise to consider as potential sleep (filters out normal sitting).
-# Normal sitting: rise=0.5-0.7. Real sleep: rise<0.4, often negative.
-MIN_SLEEP_RISE = float(os.getenv("SLEEP_MIN_RISE", "0.4"))
-# STILL_FRACTION: max centroid displacement over the window, as a fraction of box height.
-# 0.15 (restored 2026-10-05). 0.5 let a student STANDING UP pass as still (0.40 measured on the
-# camera_01 2026-09-26 17:25 production replay) and lets writing / reaching (0.2) through. The lean
-# onto the desk only delays a real sleeper: once he has been still for a window, movement is ~0.
-STILL_FRACTION = float(os.getenv("SLEEP_STILL_FRACTION", "0.15"))
+# HEAD-DOWN means the highest confident head point is AT OR BELOW the shoulder line (rise < 0).
+# A bowed but awake head (laptop, phone, writing, wiping a desk) rises 0.1-0.4 widths above it;
+# the real head-on-desk sleepers measured in October rose -0.31 to -0.01.
+HEAD_DROP_RATIO = float(os.getenv("SLEEP_HEAD_DROP_RATIO", "0.0"))
+MIN_SLEEP_RISE = float(os.getenv("SLEEP_MIN_RISE", "0.0"))
+# STILL_FRACTION: max centroid displacement over the window, as a fraction of box height. October's
+# real sleepers moved 0.055-0.185, so 0.20 keeps them; 0.5 let a student standing up and a cleaner
+# wiping (0.345) through. 0.15 would save one alarm in 2.5 h and lose the 0.185 sleeper.
+STILL_FRACTION = float(os.getenv("SLEEP_STILL_FRACTION", "0.20"))
 SLEEP_COOLDOWN_SECONDS = float(os.getenv("SLEEP_COOLDOWN_SECONDS", "600"))
 KPT_CONF = float(os.getenv("SLEEP_KPT_CONF", "0.4"))
 MIN_SHOULDER_PX = float(os.getenv("SLEEP_MIN_SHOULDER_PX", "12"))

@@ -25,13 +25,21 @@ class HeadDownTests(unittest.TestCase):
         k, c = skeleton(0.7)
         self.assertEqual(S.head_down(k, c, [80, 100, 190, 400])[0], False)
 
-    def test_head_at_shoulder_level_is_head_down(self):
-        k, c = skeleton(0.05)
-        self.assertEqual(S.head_down(k, c, [80, 150, 190, 400])[0], True)
+    def test_head_below_the_shoulder_line_is_head_down(self):
+        # October's real head-on-desk sleepers: rise -0.31 to -0.01.
+        for rise in (-0.31, -0.01):
+            k, c = skeleton(rise)
+            self.assertEqual(S.head_down(k, c, [80, 150, 190, 400])[0], True, rise)
+
+    def test_a_bowed_but_raised_head_is_not_head_down(self):
+        # 2026-11-16: the cleaner wiping a desk rose 0.18-0.31; laptop / phone / writing 0.1-0.4.
+        for rise in (0.05, 0.18, 0.31):
+            k, c = skeleton(rise)
+            self.assertEqual(S.head_down(k, c, [80, 150, 190, 400])[0], False, rise)
 
     def test_face_hidden_uses_the_top_of_the_box(self):
         k, c = skeleton(0.0, face=False)
-        self.assertEqual(S.head_down(k, c, [80, 195, 190, 400])[0], True, "nothing above the shoulders")
+        self.assertEqual(S.head_down(k, c, [80, 201, 190, 400])[0], True, "nothing above the shoulders")
         self.assertEqual(S.head_down(k, c, [80, 140, 190, 400])[0], False, "a head is above them")
 
     def test_invisible_shoulders_cannot_be_judged(self):
@@ -59,12 +67,37 @@ class TrackerTests(unittest.TestCase):
         self.assertIsNone(decision)
 
     def test_moving_student_does_not_raise(self):
-        decision, _ = self.run_track(lambda i: True, jitter=120.0)
+        # Two positions 150 px apart: 0.25 of the 300 px box from their median, past STILL_FRACTION.
+        decision, _ = self.run_track(lambda i: True, jitter=150.0)
         self.assertIsNone(decision, "writing / reaching is not sleeping")
 
     def test_short_episode_does_not_raise(self):
         # Shorter than the configured window (it was 60 s against the original 120 s window).
         decision, _ = self.run_track(lambda i: True, seconds=S.SLEEP_SECONDS * 0.8)
+        self.assertIsNone(decision)
+
+    def test_the_cleaner_wiping_a_desk_does_not_raise(self):
+        # ALM-ZEV-1C787678DA034D4A (cam02 2026-11-16 18:42 Dubai), measured on its clip: standing,
+        # head 0.18-0.31 widths above the shoulders, bent ~18 s, centroid movement 0.345. The demo
+        # values raised it; head-down is now judged by head_down() itself, so feed it real skeletons.
+        rises = [0.31, 0.18, 0.18, 0.22, 0.22, 0.26, 0.26, 0.26, 0.23, 0.24]
+        t = S.SleepTracker()
+        out = None
+        for i in range(60):                                    # even if he wiped for two minutes
+            k, c = skeleton(rises[i % len(rises)])
+            down, _ = S.head_down(k, c, [80, 150, 190, 400])
+            out = out or t.observe("camera_02", "P-F6UH-2762", [745, 185, 928, 570], down, 1000.0 + 2.0 * i)
+        self.assertIsNone(out)
+
+    def test_a_settled_sleeper_moving_like_octobers_still_raises(self):
+        # Real sleepers moved up to 0.185 of their box height: inside STILL_FRACTION.
+        # Two alternating positions sit jitter/2 from their median: 2 * 0.185 * 300 px = 0.185.
+        decision, _ = self.run_track(lambda i: True, jitter=2 * 0.185 * 300.0)
+        self.assertIsNotNone(decision)
+
+    def test_a_short_doze_is_not_reported(self):
+        # The accepted cost of the strict window: ~20 s of head-down never raises.
+        decision, _ = self.run_track(lambda i: True, seconds=20)
         self.assertIsNone(decision)
 
     def test_unjudgeable_samples_do_not_count(self):
@@ -104,7 +137,7 @@ class FakePose:
 
 class AdapterTests(unittest.TestCase):
     def test_worker_matches_skeletons_and_parks_findings(self):
-        k, c = skeleton(0.02, shoulders_y=200)
+        k, c = skeleton(-0.05, shoulders_y=200)          # head just below the shoulder line
         pose = FakePose(FakeResult([[98, 150, 202, 402]], [k], [c]))
         adapter = S.SleepingAdapter(pose=pose, log=lambda *_: None)
         adapter.set_enabled_cameras(["camera_01"])
