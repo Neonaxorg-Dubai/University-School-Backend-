@@ -47,6 +47,31 @@ alone (fall_policy.py makes the same argument).
 Every threshold that decides WHAT a fight is - proximity, IOU, strike speed,
 reach, mutual confirmation, minimum keypoints - is used verbatim from
 test_fightfall_det.py. Only the two clocks above changed.
+
+ZAYED 2026-11-16 - THE READ CLOCK IS NOT THE CAMERA'S CLOCK
+-----------------------------------------------------------
+"The MEASURED interval" above was the gap between the moments the stream reader
+got the two frames (cctv.py stamps time.time() on read). That is the capture
+interval only while the reader keeps up. When it falls behind - inference
+warm-up after a restart, a stalled camera - frames queue upstream and are then
+read in a burst, minutes of motion arriving in seconds. The read interval
+shrinks while the real one does not, and speed = displacement / interval is
+overstated by the same factor: exactly the "manufactured strikes" this module
+exists to prevent.
+
+Live: ZEV-6B27775ACBBC41F3, camera_03, 67 s after a restart (status lines
+0.8 -> 20.7 fps; camera_01/02 read 0-1 frames in one 10 s window, camera_03 97).
+Two women standing, one fixing her headscarf with both hands, raised "strikes
+3/2". The NVR footage of that moment through this adapter: no fight at the
+true clock, nor with it compressed 2x or 4x; compressed 8x it fires on the same
+pair, same box, 3-4/2 strikes.
+
+So every interval is now the LONGER of the read interval and the stream
+interval - frames elapsed on the reader's own frame counter / FIGHT_STREAM_FPS.
+A burst cannot shorten the stream interval, and a reconnect gap (frame counter
+continuous, read clock not) still lengthens the read one. Taking the longer
+can only make a limb slower and a strike window shorter in real time - never
+the reverse. Without a frame_id the read clock is used alone, as before.
 """
 
 import os
@@ -92,6 +117,9 @@ FIGHT_MAX_GAP_SECONDS = _float_env("FIGHT_MAX_GAP_SECONDS", 0.5)
 FIGHT_COOLDOWN_SECONDS = _float_env("FIGHT_COOLDOWN_SECONDS", 60.0)
 FIGHT_WINDOW_SECONDS = _float_env("FIGHT_WINDOW_SECONDS", 1.2)
 FIGHT_TRACK_CACHE_CAP = _int_env("FIGHT_TRACK_CACHE_CAP", 4096)
+#: ZAYED 2026-11-16: the cameras' own frame rate - the STREAM clock. A frame's timestamp is the
+#: moment the reader got it, not the moment the camera took it; see _elapsed().
+FIGHT_STREAM_FPS = _float_env("FIGHT_STREAM_FPS", 30.0)
 
 
 class FightEvent:
@@ -169,9 +197,9 @@ class FightAdapter:
         self._closed = False
         self._acquired = False
 
-        # per camera -> per track -> (kpts, confs, timestamp)
+        # per camera -> per track -> (kpts, confs, timestamp, frame_id)
         self._prev = defaultdict(dict)
-        # per camera -> per pair -> deque[(timestamp, a_hits, b_hits)]
+        # per camera -> per pair -> deque[(timestamp, frame_id, a_hits, b_hits)]
         self._pair_hits = defaultdict(lambda: defaultdict(deque))
         self._cooldown = {}
 
@@ -271,26 +299,27 @@ class FightAdapter:
 
         cam = item["camera_id"]
         now = item["timestamp"]
+        frame_id = item.get("frame_id")
         # camera_id + frame_id let the shared runtime compute this frame ONCE
         # and hand the same result to every other consumer asking for it.
         people = self._pose.infer(item["frame"], item["tracks"],
                                   camera_id=cam, frame_id=item.get("frame_id"))
         if len(people) < 2:
-            self._remember(cam, people, now)
+            self._remember(cam, people, now, frame_id)
             return
 
-        limb_vel = self._velocities(cam, people, now, logic)
-        self._remember(cam, people, now)
+        limb_vel = self._velocities(cam, people, now, logic, frame_id)
+        self._remember(cam, people, now, frame_id)
 
         for ta, tb, _ca, _cb, a_hits, b_hits in logic.detect_fights(people, limb_vel):
             key = tuple(sorted((str(ta), str(tb))))
             hist = self._pair_hits[cam][key]
-            hist.append((now, a_hits, b_hits))
-            while hist and (now - hist[0][0]) > FIGHT_WINDOW_SECONDS:
+            hist.append((now, frame_id, a_hits, b_hits))
+            while hist and self._elapsed(hist[0][0], hist[0][1], now, frame_id) > FIGHT_WINDOW_SECONDS:
                 hist.popleft()
 
-            a_n = sum(1 for _, a, _ in hist if a)
-            b_n = sum(1 for _, _, b in hist if b)
+            a_n = sum(1 for _, _, a, _ in hist if a)
+            b_n = sum(1 for _, _, _, b in hist if b)
             if a_n < logic.FIGHT_MIN_STRIKES_EACH or b_n < logic.FIGHT_MIN_STRIKES_EACH:
                 continue
             if now < self._cooldown.get((cam, key), 0.0):
@@ -309,7 +338,16 @@ class FightAdapter:
             event.frame = item["frame"]
             self._results.put(event)
 
-    def _velocities(self, cam, people, now, logic):
+    @staticmethod
+    def _elapsed(then, then_frame, now, now_frame):
+        """ZAYED: seconds between two frames - the longer of the read clock and the stream clock
+        (frames elapsed / FIGHT_STREAM_FPS). See the module docstring."""
+        elapsed = now - then
+        if then_frame is not None and now_frame is not None and FIGHT_STREAM_FPS > 0:
+            elapsed = max(elapsed, (now_frame - then_frame) / FIGHT_STREAM_FPS)
+        return elapsed
+
+    def _velocities(self, cam, people, now, logic, frame_id=None):
         """Limb speeds using the MEASURED interval - see module docstring."""
         prev = self._prev[cam]
         vel = {}
@@ -317,8 +355,8 @@ class FightAdapter:
             entry = prev.get(tid)
             if entry is None:
                 continue
-            pk, pc, pt = entry
-            dt = now - pt
+            pk, pc, pt, pf = entry
+            dt = self._elapsed(pt, pf, now, frame_id)
             if dt <= 0 or dt > FIGHT_MAX_GAP_SECONDS:
                 # Too long a gap: a strike would be over. Reporting a speed
                 # here would be inventing one.
@@ -327,10 +365,10 @@ class FightAdapter:
             vel[tid] = logic.limb_velocities(pk, pc, kpts, confs, bbox, 1.0 / dt)
         return vel
 
-    def _remember(self, cam, people, now):
+    def _remember(self, cam, people, now, frame_id=None):
         prev = self._prev[cam]
         for tid, kpts, confs, _bbox in people:
-            prev[tid] = (kpts, confs, now)
+            prev[tid] = (kpts, confs, now, frame_id)
         if len(prev) > FIGHT_TRACK_CACHE_CAP:
             for tid in sorted(prev, key=lambda t: prev[t][2])[:len(prev) - FIGHT_TRACK_CACHE_CAP]:
                 del prev[tid]
