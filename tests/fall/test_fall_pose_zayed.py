@@ -413,5 +413,66 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(events[0][2].scope(), "fall:T1")
 
 
+# ================================================================== 2026-11-16 seated, legs out
+#: The three live C102 alarms of 2026-11-16, all seated students, from their own event metadata:
+#: (event, torso deg, ankle->shoulder deg, box w/h, seconds since upright). Every one fired on the
+#: `ground` rule with the torso well short of horizontal - see fall_pose_policy "SEATED, LEGS OUT".
+SEATED_LEGS_OUT = [
+    ("ZEV-8A99AE07C66749A8", 57.65, 86.91, 1.021, 1.005),
+    ("ZEV-67C1C7E66F214F5E", 10.61, 77.22, 1.201, 0.548),
+    ("ZEV-211FCF8E553942FB", 62.12, 79.18, 1.157, 2.833),
+]
+
+
+def seated_legs_out(torso_deg, trunk_deg, aspect, shoulder=(1000.0, 1000.0)):
+    """Shoulders, hips, knees and ankles placed so the policy measures exactly these angles; the
+    box is the track's box at the recorded width-to-height."""
+    sx, sy = shoulder
+    hip = (sx + 100.0 * math.sin(math.radians(torso_deg)), sy + 100.0 * math.cos(math.radians(torso_deg)))
+    ankle = (sx + 260.0 * math.sin(math.radians(trunk_deg)), sy + 260.0 * math.cos(math.radians(trunk_deg)))
+    knee = ((hip[0] + ankle[0]) / 2.0, (hip[1] + ankle[1]) / 2.0)
+    pose = body(shoulder, hip, knee=knee, ankle=ankle, extra_visible=5)
+    x1, y1, x2, y2 = box_of(*pose)
+    height = (y2 - y1) + 60.0
+    cx = (x1 + x2) / 2.0
+    return pose, (cx - aspect * height / 2.0, y1 - 40.0, cx + aspect * height / 2.0, y1 - 40.0 + height)
+
+
+def seated_legs_out_frames(torso_deg, trunk_deg, aspect, since_upright, seconds=5.0):
+    pose, box = seated_legs_out(torso_deg, trunk_deg, aspect)
+    return standing_then(1.0, hold(1.0 + since_upright, seconds, pose, box))
+
+
+class SeatedLegsOut(unittest.TestCase):
+
+    def test_24_the_fixtures_measure_what_production_recorded(self):
+        for name, torso, trunk, aspect, _ in SEATED_LEGS_OUT:
+            pose, box = seated_legs_out(torso, trunk, aspect)
+            m = P.pose_measurements(*pose, box)
+            self.assertAlmostEqual(m["torso_angle"], torso, places=2, msg=name)
+            self.assertAlmostEqual(m["trunk_angle"], trunk, places=2, msg=name)
+            self.assertAlmostEqual(m["body_aspect_ratio"], aspect, places=3, msg=name)
+
+    def test_24_seated_with_the_legs_out_is_not_a_fall(self):
+        for name, torso, trunk, aspect, since in SEATED_LEGS_OUT:
+            _, events, last = run(P, seated_legs_out_frames(torso, trunk, aspect, since))
+            self.assertEqual(events, [], name)
+            self.assertIn("seated, not lying", last["T1"].reason, name)
+
+    @needs_baseline
+    def test_24_before_production_policy_raises_all_three(self):
+        for name, torso, trunk, aspect, since in SEATED_LEGS_OUT:
+            _, events, _ = run(B, seated_legs_out_frames(torso, trunk, aspect, since))
+            self.assertEqual(len(events), 1, name)
+            self.assertEqual(events[0][2].metadata()["down_rule"], "ground", name)
+
+    def test_25_ground_still_fires_with_the_torso_propped_at_its_threshold(self):
+        # The ground rule's own case is untouched: torso at 66 deg, legs out along the floor.
+        pose, box = seated_legs_out(66.0, 80.0, 1.3)
+        _, events, _ = run(P, standing_then(1.0, hold(1.5, 3.0, pose, box)))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][2].metadata()["down_rule"], "ground")
+
+
 if __name__ == "__main__":
     unittest.main()

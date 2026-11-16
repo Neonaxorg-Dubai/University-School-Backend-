@@ -65,6 +65,24 @@ Three changes, each measured on that footage:
     last upright observation. The bend's hips moved -0.07..+0.03 of one;
   * the down state must be held CONFIRM_SECONDS = 1.0 s (was 0.3 s).
 The transition requirement (clearly upright shortly before) is unchanged.
+
+ZAYED 2026-11-16 - SEATED, LEGS OUT (ops/fall_fp_2026-11-16)
+-------------------------------------------------------------
+Three live "Person Fell" alarms in C102, all seated students (two marked false by the owner, the
+third the same posture), all on the `ground` rule, none with the torso near horizontal:
+
+    ZEV-8A99AE07C66749A8  camera_02  torso 57.65  ankle->shoulder 86.91  box 1.02
+    ZEV-67C1C7E66F214F5E  camera_01  torso 10.61  ankle->shoulder 77.22  box 1.20
+    ZEV-211FCF8E553942FB  camera_02  torso 62.12  ankle->shoulder 79.18  box 1.16
+
+`ground` accepted EITHER the torso at 65 deg OR the ankle->shoulder axis at 75, and then asked the
+same ankle->shoulder axis for the lower-body evidence - so one measurement passed both gates and the
+torso was never consulted. From the ceiling, a student sitting upright with the legs stretched
+forward under the desk puts the ankles far out to the side of the shoulders: that axis reads 77-87
+deg while the back is upright, and the legs make the box wider than tall. The `ground` rule exists
+for a person on the floor with the torso propped up (fall3: torso 72, trunk 76), so it now needs the
+torso at GROUND_TORSO_DEG itself. Replayed through the production path on the NVR clip of the first
+alarm, the seated student held the old down state for the full 1.0 s; under this rule, 0.4 s.
 """
 
 import math
@@ -329,7 +347,10 @@ def lower_body_is_down(evidence, min_axis_deg):
 
 def _not_down_reason(torso, trunk, aspect, evidence):
     """ZAYED. Why this observation is not a down state, in an operator's words."""
-    if torso < GROUND_TORSO_DEG and not (trunk is not None and trunk >= TRUNK_FALL_DEG):
+    if torso < GROUND_TORSO_DEG:
+        if trunk is not None and trunk >= TRUNK_FALL_DEG:
+            return (f"torso {torso:.1f} deg < {GROUND_TORSO_DEG} deg although the ankle->shoulder "
+                    f"axis is {trunk:.1f} deg: legs out in front of an upright back - seated, not lying")
         return f"torso {torso:.1f} deg < {GROUND_TORSO_DEG} deg"
     source = evidence["lower_body_source"]
     if source is not None:
@@ -413,7 +434,7 @@ class FallPoseEvent:
                                     else round(m["shoulder_drop_ratio"], 3)),
             "hip_drop_threshold": HIP_DROP_MIN_RATIO,
             "shoulder_drop_threshold": SHOULDER_DROP_MIN_RATIO,
-            "policy_revision": "zayed-lower-body-2026-09-29",
+            "policy_revision": "zayed-seated-legs-out-2026-11-16",
         }
 
     def scope(self):
@@ -540,8 +561,12 @@ class FallPosePolicy:
         m.update(evidence)
         horizontal = (torso >= TORSO_FALL_DEG
                       and lower_body_is_down(evidence, TRUNK_FALL_DEG))
-        ground = ((torso >= GROUND_TORSO_DEG
-                   or (trunk is not None and trunk >= TRUNK_FALL_DEG))
+        #
+        # ZAYED 2026-11-16: `ground` needs the TORSO itself at GROUND_TORSO_DEG. It used to accept
+        # a steep ankle->shoulder axis in place of the torso, and that one number then also passed
+        # as the lower-body evidence. A seated student with the legs stretched under the desk, seen
+        # from the ceiling, draws exactly that axis with an upright back - see SEATED, LEGS OUT.
+        ground = (torso >= GROUND_TORSO_DEG
                   and aspect is not None and aspect >= GROUND_AR
                   and lower_body_is_down(evidence, GROUND_TORSO_DEG))
 
