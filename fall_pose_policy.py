@@ -63,7 +63,7 @@ Three changes, each measured on that footage:
   * with no knee and no ankle visible, the hips AND the shoulders must have come
     down towards the floor, in the person's own upright torso lengths from their
     last upright observation. The bend's hips moved -0.07..+0.03 of one;
-  * the down state must be held CONFIRM_SECONDS = 1.0 s (was 0.3 s).
+  * the down state must be held CONFIRM_SECONDS = 1.0 s (was 0.3 s; 3.0 s since 2026-11-17).
 The transition requirement (clearly upright shortly before) is unchanged.
 
 ZAYED 2026-11-16 - SEATED, LEGS OUT (ops/fall_fp_2026-11-16)
@@ -83,6 +83,21 @@ deg while the back is upright, and the legs make the box wider than tall. The `g
 for a person on the floor with the torso propped up (fall3: torso 72, trunk 76), so it now needs the
 torso at GROUND_TORSO_DEG itself. Replayed through the production path on the NVR clip of the first
 alarm, the seated student held the old down state for the full 1.0 s; under this rule, 0.4 s.
+
+ZAYED 2026-11-17 - HOLD 3 s (ops/false_alerts_2026-11-17, batch 4)
+-------------------------------------------------------------------
+Two more false "Person Fell" alarms in C102, both a student bent over a desk, which the overhead
+cameras see as a horizontal torso:
+
+    14:21:16  camera_01  `ground`      leaning over the desk, hands flat on it, ~2-3 s
+    14:31:48  camera_02  `horizontal`  lying forward across the desk, 18+ s
+
+Owner decision: CONFIRM_SECONDS 1.0 -> 3.0 s. A brief bend or lean no longer completes the hold
+(14:21 was borderline at 2-3 s). The only real fall on video (staged, 30 Sep) stayed on the floor
+~4.5 s, so it still fires; a real alarm now arrives ~2 s later. The adapter's
+CANDIDATE_HOLD_SECONDS went 2.0 -> 4.0 s with it, so the hold can complete for a person whose box
+narrows after landing. Time does NOT stop a long rest across a desk (14:31): that needs a
+floor-level check, which is open.
 """
 
 import math
@@ -163,6 +178,12 @@ UPRIGHT_WINDOW_SECONDS = _float_env("FALL_POSE_UPRIGHT_WINDOW", 3.0)
 GROUND_TORSO_DEG = _float_env("FALL_POSE_GROUND_TORSO_DEG", 65.0)
 GROUND_AR = _float_env("FALL_POSE_GROUND_AR", 1.0)
 
+#: ZAYED 2026-11-17: 3.0 s, was 1.0 s - see HOLD 3 s in the module docstring.
+#: A bend or lean over a desk (14:21, ~2-3 s) no longer completes the hold; the
+#: staged real fall (~4.5 s on the floor) still does. The adapter's
+#: CANDIDATE_HOLD_SECONDS is 4.0 s to match, keeping the hold inside the hot
+#: window as the 1.0/2.0 pair did. The reasoning for 1.0 s, kept as history:
+#:
 #: ZAYED: 1.0 s, was 0.3 s. On the Event 32 footage the old rule's down state
 #: ran 0.9, 1.3 and 1.2 s in the three frame-sampling phases, so time alone could
 #: not have separated that bend - the lower-body evidence does. What the longer
@@ -172,7 +193,7 @@ GROUND_AR = _float_env("FALL_POSE_GROUND_AR", 1.0)
 #: CANDIDATE_HOLD_SECONDS, so a person whose box briefly narrows while lying can
 #: still complete it. Longer is not free: any single non-down sample restarts the
 #: hold, and the same footage shows a one-sample dip inside a sustained posture.
-CONFIRM_SECONDS = _float_env("FALL_POSE_CONFIRM_SECONDS", 1.0)
+CONFIRM_SECONDS = _float_env("FALL_POSE_CONFIRM_SECONDS", 3.0)
 
 #: ZAYED: with NO knee and NO ankle visible there is no lower-body axis, and the
 #: torso plus a (desk-truncated) box is not evidence of lying down. Then both
@@ -434,7 +455,7 @@ class FallPoseEvent:
                                     else round(m["shoulder_drop_ratio"], 3)),
             "hip_drop_threshold": HIP_DROP_MIN_RATIO,
             "shoulder_drop_threshold": SHOULDER_DROP_MIN_RATIO,
-            "policy_revision": "zayed-seated-legs-out-2026-11-16",
+            "policy_revision": "zayed-hold-3s-2026-11-17",
         }
 
     def scope(self):

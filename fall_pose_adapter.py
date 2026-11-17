@@ -90,7 +90,18 @@ POSE_CONF = _float_env("FALL_POSE_CONF", 0.25)
 POSE_MATCH_IOU = _float_env("FALL_POSE_MATCH_IOU", 0.30)
 
 CANDIDATE_AR = _float_env("FALL_POSE_CANDIDATE_AR", 0.75)
-CANDIDATE_HOLD_SECONDS = _float_env("FALL_POSE_CANDIDATE_HOLD_SECONDS", 2.0)
+#: ZAYED 2026-11-17: 4.0 s, was 2.0 s. The policy's CONFIRM_SECONDS went 1.0 -> 3.0 s
+#: (fall_pose_policy, HOLD 3 s). A track is only evaluated while hot, so the hot window
+#: must outlast the hold: someone whose box turns narrow after landing (lying along the
+#: camera's line of sight) is still evaluated for 4 s after the last wide frame.
+#: COST: up to twice the pose passes that the hot window causes. Live on 17 Nov, 08:49-
+#: 10:50 UTC: 9.1 passes/s at ~37 ms each on the two armed cameras; with few people in
+#: the room, 0.36/s against 0.09 candidate track-frames/s, i.e. mostly hot-window frames.
+#: In class 74% of person observations are candidates, so nearly every frame is already
+#: submitted; the extra passes come mostly with few people present. Bounded by one pass
+#: per armed camera frame (10/s each). The pose worker drops on a
+#: full queue and never blocks a camera. Rollback without code: FALL_POSE_CANDIDATE_HOLD_SECONDS=2.
+CANDIDATE_HOLD_SECONDS = _float_env("FALL_POSE_CANDIDATE_HOLD_SECONDS", 4.0)
 
 QUEUE_SIZE = _int_env("FALL_POSE_QUEUE_SIZE", 8)
 #: Minimum wall-clock gap between two submissions for one camera. 0.0 means

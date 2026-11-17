@@ -474,5 +474,36 @@ class SeatedLegsOut(unittest.TestCase):
         self.assertEqual(events[0][2].metadata()["down_rule"], "ground")
 
 
+# ================================================================== 2026-11-17 hold 3 s
+#: Owner decision after the 17 Nov false falls (ops/false_alerts_2026-11-17, batch 4): the down state
+#: must be held 3 s. 14:21:16 camera_01 leaned over a desk for ~2-3 s; the only real fall on video
+#: (staged, 30 Sep) stayed on the floor ~4.5 s. Skipped when FALL_POSE_CONFIRM_SECONDS overrides it.
+default_hold = unittest.skipIf("FALL_POSE_CONFIRM_SECONDS" in os.environ, "hold overridden by env")
+
+
+class HoldThreeSeconds(unittest.TestCase):
+
+    @default_hold
+    def test_26_the_default_hold_is_three_seconds(self):
+        self.assertEqual(P.CONFIRM_SECONDS, 3.0)
+
+    @default_hold
+    def test_27_a_brief_lean_of_two_and_a_half_seconds_does_not_fire(self):
+        frames = standing_then(1.0, hold(1.5, 2.5, LYING) + hold(1.5 + 2.5 + DT, 3.0, STANDING))
+        self.assertEqual(run(P, frames)[1], [])
+
+    @default_hold
+    def test_28_the_staged_fall_four_and_a_half_seconds_down_still_fires(self):
+        _, events, _ = run(P, standing_then(1.0, hold(1.5, 4.5, LYING) + hold(1.5 + 4.5 + DT, 3.0, STANDING)))
+        self.assertEqual(len(events), 1)
+        self.assertAlmostEqual(events[0][0] - 1.5, 3.0, delta=DT + 1e-9)
+
+    def test_29_the_adapter_keeps_a_track_hot_for_longer_than_the_hold(self):
+        # A track is evaluated only while hot: the hold must be able to complete after the last
+        # wide (candidate) frame, with a margin of at least one second as the 1.0/2.0 pair had.
+        import fall_pose_adapter as A
+        self.assertGreaterEqual(A.CANDIDATE_HOLD_SECONDS, P.CONFIRM_SECONDS + 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

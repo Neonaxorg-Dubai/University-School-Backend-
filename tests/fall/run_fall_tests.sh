@@ -7,9 +7,11 @@
 #    runs - `git show $BASELINE_REF:fall_pose_policy.py`, default main - is passed as the "before",
 #    so the Event 32 fixtures must still reproduce its false alarm.
 # 2. Dubai's own test_fall_pose.py from the frozen repository, UNMODIFIED, against copies of this
-#    checkout's modules: once as shipped, and once with FALL_POSE_CONFIRM_SECONDS=0.3 so the
-#    structural change is measured apart from the longer hold. Every Dubai failure must be one
-#    of the classified ones below, and every classified one must fail - anything else fails the run.
+#    checkout's modules: once as shipped, once with FALL_POSE_CONFIRM_SECONDS=0.3 so the
+#    structural change is measured apart from the longer hold, and once with 1.0 - the hold before
+#    2026-11-17 - which must give exactly the failures it gave then, so the 3 s hold is the only
+#    difference. Every Dubai failure must be one of the classified ones below, and every classified
+#    one must fail - anything else fails the run.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
@@ -49,6 +51,10 @@ why = {"2": "missing test data: pose_capture.json is in no repository",
        "4": "pinned to the 0.3 s hold: observes 0.76 s", "9": "pinned to the 0.3 s hold: observes 0.76 s",
        "18": "pinned to the 0.3 s hold: observes 0.76 s", "19": "pinned to the 0.3 s hold: observes 0.76 s",
        "22": "pinned to the 0.3 s hold: observes 0.96 s",
+       "5": "shorter than the 3 s hold: observes 1.97 s at 30 fps, 2.36 s at 25 fps",
+       "21": "shorter than the 3 s hold: observes 1.56 s", "24": "shorter than the 3 s hold: observes 1.56 s",
+       "29": "shorter than the 3 s hold: observes 1.16 s", "36": "shorter than the 3 s hold: observes 2.36 s",
+       "37": "shorter than the 3 s hold: observes 1.16 s",
        "34": "pinned to the 0.3 s hold: asserts CONFIRM_SECONDS == 0.3"}
 print(f"   {label}: {total.group(1)} passed, {total.group(2)} failed")
 for n in sorted(failed, key=int):
@@ -65,7 +71,11 @@ PY
 
 echo "== Dubai test_fall_pose.py (unmodified) on this checkout, CONFIRM_SECONDS as shipped"
 out=$(cd /w/dubai && python test_fall_pose.py 2>&1) || true
-classify "as shipped" "2 10 32 4 9 18 19 22 34" "$out" || status=1
+classify "as shipped" "2 10 32 4 9 18 19 22 34 5 21 24 29 36 37" "$out" || status=1
+
+echo "== Dubai test_fall_pose.py (unmodified) on this checkout, FALL_POSE_CONFIRM_SECONDS=1.0 (the hold before 2026-11-17)"
+out=$(cd /w/dubai && FALL_POSE_CONFIRM_SECONDS=1.0 python test_fall_pose.py 2>&1) || true
+classify "hold at 1.0 s" "2 10 32 4 9 18 19 22 34" "$out" || status=1
 
 echo "== Dubai test_fall_pose.py (unmodified) on this checkout, FALL_POSE_CONFIRM_SECONDS=0.3"
 out=$(cd /w/dubai && FALL_POSE_CONFIRM_SECONDS=0.3 python test_fall_pose.py 2>&1) || true
