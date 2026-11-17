@@ -43,8 +43,12 @@ SLEEP_SAMPLE_SECONDS = float(os.getenv("SLEEP_SAMPLE_SECONDS", "2.0"))
 #     demo + still .15     78               60 s, drop 0.00, still .20    6  <- these defaults
 # The 6 left are students typing, on a phone or writing with the head bowed BELOW the shoulders:
 # head height cannot tell those from sleep at this camera angle - see the report.
-# Cost: a doze shorter than ~55 s is never reported.
-SLEEP_SECONDS = float(os.getenv("SLEEP_SECONDS", "60"))
+# ZAYED 2026-11-17 - owner: "increase the sleeping seconds to 120s from 60s". 16 alarms on camera_02 in
+# 2 h of class (09:42-11:52 Dubai), every one a student on a phone or laptop. Same re-score, same footage:
+#     60 s -> 6 alarms     90 s -> 3     120 s -> 3     180 s -> 2
+# 120 s halves them; it does not remove phone users who stay bowed for two minutes (a hands check is
+# being validated separately). Cost: a doze shorter than ~110 s is never reported.
+SLEEP_SECONDS = float(os.getenv("SLEEP_SECONDS", "120"))
 SLEEP_MIN_SAMPLES = int(os.getenv("SLEEP_MIN_SAMPLES", "10"))
 HEAD_DOWN_FRACTION = float(os.getenv("SLEEP_HEAD_DOWN_FRACTION", "0.8"))
 # HEAD-DOWN means the highest confident head point is AT OR BELOW the shoulder line (rise < 0).
