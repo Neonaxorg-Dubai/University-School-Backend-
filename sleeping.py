@@ -63,6 +63,23 @@ STILL_FRACTION = float(os.getenv("SLEEP_STILL_FRACTION", "0.20"))
 SLEEP_COOLDOWN_SECONDS = float(os.getenv("SLEEP_COOLDOWN_SECONDS", "600"))
 KPT_CONF = float(os.getenv("SLEEP_KPT_CONF", "0.4"))
 MIN_SHOULDER_PX = float(os.getenv("SLEEP_MIN_SHOULDER_PX", "12"))
+# ZAYED 2026-11-21 (fix/sleeping-false-alarms) - FACE-HIDDEN FALLBACK. When no head point reaches KPT_CONF
+# the live rule used the TOP OF THE BOX as the head. For a student slumped forward with the face in the arms
+# the top of the box is the upper BACK, which sits above the shoulder line, so the sample was judged UPRIGHT -
+# the opposite of the truth. Measured on the 19 Nov genuine back-row sleeper (camera_01, owner recording
+# back_sleeping/, 23-152 s): 26 of 65 samples had no head point >= KPT_CONF; the box top gave rise +0.21..+0.47
+# (upright) while the head points the model placed (conf 0.1-0.4) sat below the shoulders (rise -0.18..-0.02).
+# Head-down fraction 38/65 = 58 % < 80 %, so the live rule never raised for him; with this fallback 64/65.
+# (Pose source for these numbers: the production weights on CPU, development only - see the validation folder.)
+# Now the head points the model DID place, at >= HEAD_FALLBACK_CONF, are used before the box top.
+# 0 restores the previous behaviour exactly.
+HEAD_FALLBACK_CONF = float(os.getenv("SLEEP_HEAD_FALLBACK_CONF", "0.10"))
+# A low-confidence point is uncertain, so it must sit clearly BELOW the shoulder line, not on it: margin in
+# shoulder widths. Without it (0) the fallback re-raised a known false alarm (17 Nov 11:41 camera_02, a student
+# whose face-hidden head points sat at -0.00..-0.04). 0.03-0.05 kept every genuine gain on the 19 Nov footage,
+# 0.08 lost one. FITTED ON FEW CASES with development (CPU) poses - confirm on the production engine.
+HEAD_FALLBACK_MARGIN = float(os.getenv("SLEEP_HEAD_FALLBACK_MARGIN", "0.05"))
+RULE_REVISION = "zayed-sleep-fallback-chain-2026-11-22"
 # MATCH_IOU: minimum IoU between main tracker bbox and pose model bbox to associate them.
 # Raised from 0.3 to 0.45 to prevent wrong associations when detector and pose model
 # detect different nearby people. At 0.3, two people standing close can be mismatched.
@@ -80,6 +97,17 @@ POSE_TRACK_IOU = float(os.getenv("SLEEP_POSE_TRACK_IOU", "0.20"))
 # When main detector re-detects a person previously only seen by pose model,
 # we can link the POSE_* ID to the main tracker ID within this window.
 POSE_RECONCILE_SECONDS = float(os.getenv("SLEEP_POSE_RECONCILE_SECONDS", "10.0"))
+# ZAYED 2026-11-22 (fix/sleeping-false-alarms) - IDENTITY FOR THE SLEEPING RULE. "track" (the live behaviour) follows
+# the person detector's tracks; a head-down sleeper at the back of the room drops below the camera's person
+# confidence (0.45) for most of his sleep (19 Nov camera_01 back row: no person box in 47 of 65 samples, 8 track ids),
+# so no track ever covers the 108 s the rule needs - while the pose model found him in 66 of 66 samples.
+# "chain": every skeleton of the sampled frame is followed by its own box (IoU >= SLEEP_CHAIN_IOU with the
+# identity's last box, seen within SLEEP_CHAIN_GAP s); the detector track id is still reported when one matches
+# (face naming on the dashboard), the chain id otherwise. Validated on the production engine in
+# ops/cctv_sleeping_closure_2026-11-22 (back sleeper recovered 3/3 phases; no new alarm on camera_01 negatives).
+IDENTITY = os.getenv("SLEEP_IDENTITY", "chain").strip().lower()
+CHAIN_IOU = float(os.getenv("SLEEP_CHAIN_IOU", "0.30"))
+CHAIN_GAP = float(os.getenv("SLEEP_CHAIN_GAP", "10.0"))
 
 NOSE, L_EYE, R_EYE, L_EAR, R_EAR, L_SHOULDER, R_SHOULDER = 0, 1, 2, 3, 4, 5, 6
 HEAD_POINTS = (NOSE, L_EYE, R_EYE, L_EAR, R_EAR)
@@ -141,7 +169,15 @@ def head_down(kpts, confs, bbox):
         # Also require rise < MIN_SLEEP_RISE to filter normal sitting (rise=0.5-0.7)
         is_down = rise < HEAD_DROP_RATIO and rise < MIN_SLEEP_RISE
         return is_down, {"head_rise": round(float(rise), 2), **detail_base}
-    # No head keypoints confident — face buried in arms; use bbox top as proxy
+    # No head keypoint confident - face buried in the arms. Use the head points the model still placed at low
+    # confidence (the highest of them, the conservative choice); only when there are none, the top of the box.
+    if HEAD_FALLBACK_CONF > 0:
+        low = [i for i in HEAD_POINTS if confs[i] >= HEAD_FALLBACK_CONF]
+        if low:
+            rise = (sy - min(kpts[i][1] for i in low)) / width
+            is_down = rise < HEAD_DROP_RATIO - HEAD_FALLBACK_MARGIN and rise < MIN_SLEEP_RISE
+            return is_down, {"head_rise": round(float(rise), 2), "face_hidden": True,
+                             "head_low_confidence": True, **detail_base}
     rise = (sy - bbox[1]) / width
     is_down = rise < HEAD_DROP_RATIO and rise < MIN_SLEEP_RISE
     return is_down, {"head_rise": round(float(rise), 2),
@@ -192,7 +228,8 @@ class SleepFinding:
         return {"track_id": self.track_id, "samples": self.samples,
                 "head_down_fraction": round(self.down_fraction, 2),
                 "movement_fraction": round(self.movement, 3), "duration_seconds": round(self.span, 1),
-                "method": "pose_head_at_shoulder_level_and_still",
+                "method": "pose_head_at_shoulder_level_and_still", "rule_revision": RULE_REVISION,
+                "identity": IDENTITY, **({"chain_id": self.chain_id} if getattr(self, "chain_id", None) else {}),
                 "semantic_note": "head down and still for a sustained period - posture heuristic, not proof of sleep"}
 
 
@@ -285,6 +322,8 @@ class SleepingAdapter:
         self._queue = queue.Queue(maxsize=QUEUE_SIZE)
         self._results = queue.Queue(maxsize=64)
         self._tracker = SleepTracker()
+        self._chains = {}            # IDENTITY "chain": camera -> [{id, box, last}]
+        self._chain_seq = 0
         self._stop = threading.Event()
         self._thread = None
         self._acquired = False
@@ -344,6 +383,13 @@ class SleepingAdapter:
         kcf = (result.keypoints.conf.cpu().numpy() if result.keypoints.conf is not None
                else np.ones(kxy.shape[:2]))
 
+        if IDENTITY == "chain":
+            scores = (result.boxes.conf.cpu().numpy() if getattr(result.boxes, "conf", None) is not None
+                      else np.ones(len(boxes)))
+            self._process_chain(camera_id, frame, tracks, observed_at, frame_width, frame_height, boxes, kxy, kcf, scores)
+            self._tracker.prune(observed_at)
+            return
+
         # ── Pass 1: main-tracker persons matched to pose skeletons ────────────
         # Uses the main detector's track ID so the alert bbox matches the
         # tracker's bounding box (the one drawn on screen). This is the
@@ -379,6 +425,46 @@ class SleepingAdapter:
 
         self._tracker.prune(observed_at)
 
+    def _process_chain(self, camera_id, frame, tracks, observed_at, frame_width, frame_height, boxes, kxy, kcf, scores):
+        """IDENTITY "chain": every skeleton, followed by its own box across samples (see IDENTITY)."""
+        chains = [c for c in self._chains.get(camera_id, []) if observed_at - c["last"] <= CHAIN_GAP]
+        taken = set()
+        for i in sorted(range(len(boxes)), key=lambda j: -float(scores[j])):
+            box = [float(v) for v in boxes[i]]
+            best, best_iou = None, CHAIN_IOU
+            for c in chains:
+                if c["id"] in taken:
+                    continue
+                v = _iou(c["box"], box)
+                if v >= best_iou:
+                    best, best_iou = c, v
+            if best is None:
+                self._chain_seq += 1
+                best = {"id": f"SLP-{self._chain_seq:05d}", "box": box, "last": observed_at}
+                chains.append(best)
+            taken.add(best["id"]); best["box"], best["last"] = box, observed_at
+            down, _ = head_down(kxy[i], kcf[i], box)
+            if down is not None:
+                self.judged += 1
+                self.head_down_samples += int(down)
+            decision = self._tracker.observe(camera_id, best["id"], box, down, observed_at)
+            if decision:
+                reported, r_iou = best["id"], MATCH_IOU            # the detector's track id when one matches
+                for track_id, tbox in tracks:
+                    v = _iou(tbox, box)
+                    if v >= r_iou:
+                        reported, r_iou = track_id, v
+                finding = SleepFinding(camera_id, reported, box, frame, frame_width, frame_height, observed_at,
+                                       decision["samples"], decision["down_fraction"], decision["movement"],
+                                       decision["span"])
+                finding.chain_id = best["id"]
+                try:
+                    self._results.put_nowait(finding)
+                    self.raised += 1
+                except queue.Full:
+                    self.dropped += 1
+        self._chains[camera_id] = chains
+
     def flush(self):
         findings = []
         while True:
@@ -390,6 +476,7 @@ class SleepingAdapter:
     def forget_camera(self, camera_id):
         self._next_sample.pop(camera_id, None)
         self._tracker.forget_camera(camera_id)
+        self._chains.pop(camera_id, None)
 
     def close(self):
         self._stop.set()
@@ -400,7 +487,7 @@ class SleepingAdapter:
                   f"dropped={self.dropped} errors={self.errors}")
 
     def stats(self):
-        return {"cameras": sorted(self._enabled), "submitted": self.submitted, "processed": self.processed,
+        return {"cameras": sorted(self._enabled), "identity": IDENTITY, "submitted": self.submitted, "processed": self.processed,
                 "judged": self.judged, "head_down_samples": self.head_down_samples, "no_pose": self.no_pose,
                 "raised": self.raised, "dropped": self.dropped, "errors": self.errors,
                 "queue_depth": self._queue.qsize()}
