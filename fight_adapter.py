@@ -120,13 +120,39 @@ FIGHT_TRACK_CACHE_CAP = _int_env("FIGHT_TRACK_CACHE_CAP", 4096)
 #: ZAYED 2026-11-16: the cameras' own frame rate - the STREAM clock. A frame's timestamp is the
 #: moment the reader got it, not the moment the camera took it; see _elapsed().
 FIGHT_STREAM_FPS = _float_env("FIGHT_STREAM_FPS", 30.0)
+#: ZAYED 2026-11-22 (fix/cctv-false-alarm-closure) - CLASS B, ONE-SIDED ASSAULT. The mutual rule (class A, below,
+#: unchanged) needs strikes from BOTH people, so an attack on someone who does not hit back is never reported: the
+#: staged 30 Sep camera_02 fight (one attacker, 15-20 strike frames, victim 0-9) was missed in every phase. Class B
+#: reports ONE attacker repeatedly striking ONE victim: >= FIGHT_ASSAULT_MIN_STRIKES strike frames within
+#: FIGHT_ASSAULT_WINDOW_SECONDS, in >= FIGHT_ASSAULT_MIN_BURSTS separate bursts (a new burst starts after a gap of more
+#: than FIGHT_ASSAULT_BURST_GAP s). Measured on the production engines (21 Nov replays, one skeleton per person):
+#:   staged assault        10-12 strike frames and 4-5 bursts within 10 s (3 phases)
+#:   every false clip      at most 6 strike frames and 3 bursts within 10 s (doorway 10:48, door crowd, neighbours)
+#: Same strike definition, same proximity, same one-skeleton-per-person ownership, same per-pair cooldown as class A.
+#: 0 strikes = off (the live behaviour).
+FIGHT_ASSAULT_MIN_STRIKES = _int_env("FIGHT_ASSAULT_MIN_STRIKES", 8)
+FIGHT_ASSAULT_WINDOW_SECONDS = _float_env("FIGHT_ASSAULT_WINDOW_SECONDS", 10.0)
+FIGHT_ASSAULT_MIN_BURSTS = _int_env("FIGHT_ASSAULT_MIN_BURSTS", 3)
+FIGHT_ASSAULT_BURST_GAP = _float_env("FIGHT_ASSAULT_BURST_GAP", 0.6)
+FIGHT_RULE_REVISION = "zayed-fight-assault-2026-11-22"
+
+
+def assault_evidence(strike_times, now):
+    """(strikes, bursts) of ONE attacker on ONE victim within the assault window ending at `now`."""
+    ts = [t for t in strike_times if 0 <= now - t <= FIGHT_ASSAULT_WINDOW_SECONDS]
+    bursts, last = 0, None
+    for t in ts:
+        if last is None or t - last > FIGHT_ASSAULT_BURST_GAP:
+            bursts += 1
+        last = t
+    return len(ts), bursts
 
 
 class FightEvent:
     """One confirmed fight between two tracked people."""
 
     def __init__(self, camera_id, track_a, track_b, strikes_a, strikes_b,
-                 bbox, observed_at, frame_width=None, frame_height=None):
+                 bbox, observed_at, frame_width=None, frame_height=None, kind="mutual", bursts=None):
         self.camera_id = camera_id
         self.track_a = track_a
         self.track_b = track_b
@@ -136,6 +162,8 @@ class FightEvent:
         self.observed_at = observed_at
         self.frame_width = frame_width
         self.frame_height = frame_height
+        self.kind = kind                 # "mutual" (class A) or "one_sided_assault" (class B: track_a attacks)
+        self.bursts = bursts
 
     @property
     def track_id(self):
@@ -148,8 +176,12 @@ class FightEvent:
             "track_b": self.track_b,
             "strikes_a": self.strikes_a,
             "strikes_b": self.strikes_b,
-            "window_seconds": FIGHT_WINDOW_SECONDS,
-            "mutual": True,
+            "window_seconds": FIGHT_WINDOW_SECONDS if self.kind == "mutual" else FIGHT_ASSAULT_WINDOW_SECONDS,
+            "mutual": self.kind == "mutual",
+            "fight_class": self.kind,
+            **({"attacker": self.track_a, "victim": self.track_b, "bursts": self.bursts}
+               if self.kind == "one_sided_assault" else {}),
+            "rule_revision": FIGHT_RULE_REVISION,
             "method": "pose_limb_velocity_strike",
             "pose_used": True,
         }
@@ -201,6 +233,7 @@ class FightAdapter:
         self._prev = defaultdict(dict)
         # per camera -> per pair -> deque[(timestamp, frame_id, a_hits, b_hits)]
         self._pair_hits = defaultdict(lambda: defaultdict(deque))
+        self._assault = defaultdict(lambda: defaultdict(deque))   # cam -> (attacker, victim) -> strike times
         self._cooldown = {}
 
         self._thread = None
@@ -320,23 +353,56 @@ class FightAdapter:
 
             a_n = sum(1 for _, _, a, _ in hist if a)
             b_n = sum(1 for _, _, _, b in hist if b)
-            if a_n < logic.FIGHT_MIN_STRIKES_EACH or b_n < logic.FIGHT_MIN_STRIKES_EACH:
+            kind, attacker, victim, bursts = None, ta, tb, None
+            if a_n >= logic.FIGHT_MIN_STRIKES_EACH and b_n >= logic.FIGHT_MIN_STRIKES_EACH:
+                kind = "mutual"                                           # class A, unchanged
+            elif FIGHT_ASSAULT_MIN_STRIKES > 0:                           # class B
+                for att, vic, hit in ((ta, tb, a_hits), (tb, ta, b_hits)):
+                    times = self._assault[cam][(str(att), str(vic))]
+                    if times and times[-1] > self._clock(now, frame_id):
+                        times.clear()                     # the clock went backwards (stream reconnect): start over
+                    if hit:
+                        times.append(self._clock(now, frame_id))
+                    while times and self._clock(now, frame_id) - times[0] > FIGHT_ASSAULT_WINDOW_SECONDS:
+                        times.popleft()
+                    n, b = assault_evidence(times, self._clock(now, frame_id))
+                    if kind is None and n >= FIGHT_ASSAULT_MIN_STRIKES and b >= FIGHT_ASSAULT_MIN_BURSTS:
+                        kind, attacker, victim, bursts = "one_sided_assault", att, vic, b
+                        a_n, b_n = n, sum(1 for t in self._assault[cam][(str(vic), str(att))]
+                                          if self._clock(now, frame_id) - t <= FIGHT_ASSAULT_WINDOW_SECONDS)
+            if kind is None:
                 continue
             if now < self._cooldown.get((cam, key), 0.0):
                 continue
             self._cooldown[(cam, key)] = now + FIGHT_COOLDOWN_SECONDS
             hist.clear()
+            self._assault[cam].pop((str(ta), str(tb)), None)
+            self._assault[cam].pop((str(tb), str(ta)), None)
 
             bbox = self._union_bbox(people, ta, tb)
             self._stats.raised += 1
             event = FightEvent(
-                camera_id=cam, track_a=str(ta), track_b=str(tb),
+                camera_id=cam, track_a=str(attacker), track_b=str(victim),
                 strikes_a=a_n, strikes_b=b_n, bbox=bbox, observed_at=now,
-                frame_width=item["frame_width"], frame_height=item["frame_height"])
+                frame_width=item["frame_width"], frame_height=item["frame_height"], kind=kind, bursts=bursts)
             # The decision frame, for the evidence crop: a reference to this
             # worker's own frame.copy(), the frame the strikes were measured on.
             event.frame = item["frame"]
             self._results.put(event)
+
+        # ZAYED 2026-11-22: class-B memory stays bounded - drop every directed history with no strike inside the
+        # window (it can no longer contribute; the next evaluation would prune it to empty anyway).
+        if FIGHT_ASSAULT_MIN_STRIKES > 0 and self._assault.get(cam):
+            clock = self._clock(now, frame_id)
+            for k in [k for k, d in self._assault[cam].items() if not d or clock - d[-1] > FIGHT_ASSAULT_WINDOW_SECONDS]:
+                del self._assault[cam][k]
+
+    def _clock(self, now, frame_id):
+        """ZAYED: a time for the class-B strike history on the same clock _elapsed() trusts - the stream clock
+        (frame_id / FIGHT_STREAM_FPS) when frame ids exist, the read clock otherwise."""
+        if frame_id is not None and FIGHT_STREAM_FPS > 0:
+            return frame_id / FIGHT_STREAM_FPS
+        return now
 
     @staticmethod
     def _elapsed(then, then_frame, now, now_frame):
