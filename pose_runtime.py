@@ -37,6 +37,13 @@ POSE_MODEL_FALLBACK = os.getenv("POSE_ADAPTER_MODEL_PT", "models/yolo26m-pose.pt
 POSE_IMGSZ = int(os.getenv("POSE_ADAPTER_IMGSZ", "640"))
 POSE_CONF = float(os.getenv("POSE_ADAPTER_CONF", "0.35"))
 POSE_MATCH_IOU = float(os.getenv("POSE_ADAPTER_MATCH_IOU", "0.3"))
+#: ZAYED 2026-11-19: ONE skeleton per track, assigned greedily by IoU (best pair first, each skeleton and each
+#: track used once). Before, every track took its best-IoU skeleton independently, so two tracks on one
+#: student (a duplicate track, box IoU 0.67-0.78) - or two people overlapping in the view - could hold the
+#: SAME skeleton, and one person's hand going into her bag counted as each "hitting" the other: the
+#: 19 Nov 13:35 camera_03 false fight (ops/false_alerts_2026-11-19). Fight is the only consumer of this
+#: runtime (fall_pose_adapter has its own one-to-one association).
+POSE_ONE_TO_ONE = os.getenv("POSE_ADAPTER_ONE_TO_ONE", "1").strip().lower() not in ("0", "false", "no", "off")
 
 # Result distribution. One frame -> one inference -> N consumers.
 # Keyed on (camera_id, frame_id): cctv.py gives every CameraStream its own
@@ -165,18 +172,34 @@ class PoseRuntime:
                    else np.ones(kxy.shape[:2]))
 
             people = []
-            for track_id, bbox in tracks:
-                best_iou, best_i = 0.0, None
-                for i, b in enumerate(boxes):
-                    iou = _box_iou(bbox, b)
-                    if iou > best_iou:
-                        best_iou, best_i = iou, i
-                # An unmatched track is skipped rather than guessed at: giving a
-                # person somebody else's skeleton is worse than no result.
-                if best_i is None or best_iou < POSE_MATCH_IOU:
-                    continue
-                people.append((track_id, kxy[best_i], kcf[best_i],
-                               np.array(bbox, dtype=float)))
+            if POSE_ONE_TO_ONE:
+                # ZAYED: greedy one-to-one, best IoU first; ties keep the input order.
+                tracks = list(tracks)
+                cands = sorted(((_box_iou(bbox, b), ti, i) for ti, (_tid, bbox) in enumerate(tracks)
+                                for i, b in enumerate(boxes)), key=lambda c: (-c[0], c[1], c[2]))
+                used_t, used_p, chosen = set(), set(), {}
+                for iou, ti, i in cands:
+                    if iou < POSE_MATCH_IOU:
+                        break
+                    if ti in used_t or i in used_p:
+                        continue
+                    used_t.add(ti); used_p.add(i); chosen[ti] = i
+                for ti, (track_id, bbox) in enumerate(tracks):
+                    if ti in chosen:
+                        people.append((track_id, kxy[chosen[ti]], kcf[chosen[ti]], np.array(bbox, dtype=float)))
+            else:
+                for track_id, bbox in tracks:
+                    best_iou, best_i = 0.0, None
+                    for i, b in enumerate(boxes):
+                        iou = _box_iou(bbox, b)
+                        if iou > best_iou:
+                            best_iou, best_i = iou, i
+                    # An unmatched track is skipped rather than guessed at: giving a
+                    # person somebody else's skeleton is worse than no result.
+                    if best_i is None or best_iou < POSE_MATCH_IOU:
+                        continue
+                    people.append((track_id, kxy[best_i], kcf[best_i],
+                                   np.array(bbox, dtype=float)))
             self._publish(key, people)
             return people
         except Exception as exc:  # noqa: BLE001 - never reaches the worker loop
