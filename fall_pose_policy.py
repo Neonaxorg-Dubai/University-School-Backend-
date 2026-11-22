@@ -213,6 +213,25 @@ CONFIRM_SECONDS = _float_env("FALL_POSE_CONFIRM_SECONDS", 3.0)
 #: straight away from the camera shows less drop than one across its view.
 HIP_DROP_MIN_RATIO = _float_env("FALL_POSE_HIP_DROP_RATIO", 1.0)
 SHOULDER_DROP_MIN_RATIO = _float_env("FALL_POSE_SHOULDER_DROP_RATIO", 2.0)
+
+#: ZAYED 2026-11-21 - SEATED LEAN AT THE FRAME EDGE (ops/cctv_code_first_validation_2026-11-21).
+#: The two false falls that the 3 s hold does not remove (18 Nov 10:27, 19 Nov 08:29, camera_02)
+#: are the same seat at the LEFT EDGE of the view: a student leaning forward over the desk.
+#: The frame edge cuts her box (x = 0), which widens it past GROUND_AR, and the wide-angle
+#: corner tilts the torso past GROUND_TORSO_DEG. Her own hips say she never went down: since
+#: she was last upright they moved UP the image -0.36 and -0.74 upright torso lengths
+#: (GPU replay, 3 phases each). The genuine fall of 19 Nov 18:11 came DOWN +0.60..+0.63 and
+#: its box is not at an edge. Two conditions, both required, so the rule stays narrow:
+#:   * the person's box touches the left or right frame edge (EDGE_MARGIN_PX), where the box
+#:     shape and the torso angle are known to be unreliable, AND
+#:   * the hips have RISEN since the last upright observation by more than EDGE_HIP_RISE.
+#: A body that ends up on the floor does not have its hips higher than when it was upright;
+#: this is not a threshold fitted to the size of one genuine fall (the shoulder-drop proposal
+#: 22c2556 was, and missed that fall at 1.27 < 1.5). A fall in the middle of the view is
+#: untouched. A fall at the edge with the hips coming down is untouched. 0 disables the rule.
+EDGE_HIP_RISE = _float_env("FALL_POSE_EDGE_HIP_RISE", 0.20)
+EDGE_MARGIN_PX = _float_env("FALL_POSE_EDGE_MARGIN_PX", 2.0)
+POLICY_REVISION = "zayed-edge-hip-rise-2026-11-21"
 MIN_CONFIDENT_KPTS = _int_env("FALL_POSE_MIN_KPTS", 8)
 KPT_CONF = _float_env("FALL_POSE_KPT_CONF", 0.30)
 
@@ -366,6 +385,20 @@ def lower_body_is_down(evidence, min_axis_deg):
             and hip_drop >= HIP_DROP_MIN_RATIO and shoulder_drop >= SHOULDER_DROP_MIN_RATIO)
 
 
+def seated_lean_at_edge(bbox, frame_width, evidence):
+    """ZAYED 2026-11-21. True when the box touches the left/right frame edge AND the hips have
+    risen more than EDGE_HIP_RISE upright torso lengths since the last upright observation
+    (see EDGE_HIP_RISE). Unknown frame width or no upright reference: False (rule not applied)."""
+    if EDGE_HIP_RISE <= 0 or not frame_width:
+        return False
+    hip_drop = evidence.get("hip_drop_ratio")
+    if hip_drop is None:
+        return False
+    at_edge = (float(bbox[0]) <= EDGE_MARGIN_PX
+               or float(bbox[2]) >= float(frame_width) - EDGE_MARGIN_PX)
+    return at_edge and hip_drop < -EDGE_HIP_RISE
+
+
 def _not_down_reason(torso, trunk, aspect, evidence):
     """ZAYED. Why this observation is not a down state, in an operator's words."""
     if torso < GROUND_TORSO_DEG:
@@ -455,7 +488,8 @@ class FallPoseEvent:
                                     else round(m["shoulder_drop_ratio"], 3)),
             "hip_drop_threshold": HIP_DROP_MIN_RATIO,
             "shoulder_drop_threshold": SHOULDER_DROP_MIN_RATIO,
-            "policy_revision": "zayed-hold-3s-2026-11-17",
+            "policy_revision": POLICY_REVISION,
+            "edge_hip_rise": EDGE_HIP_RISE,
         }
 
     def scope(self):
@@ -482,7 +516,7 @@ class _Result:
 
 class _TrackState:
     __slots__ = ("state", "since", "last_seen", "cooldown_until",
-                 "event_sent", "uncertain_count", "last_upright", "upright_ref")
+                 "event_sent", "uncertain_count", "last_upright", "upright_ref", "edge_logged")
 
     def __init__(self):
         self.state = NORMAL
@@ -497,6 +531,8 @@ class _TrackState:
         #: ZAYED: (hip_y, shoulder_y, torso_length) at that moment - the person's
         #: own upright geometry, which lower_body_evidence() measures drops from.
         self.upright_ref = None
+        #: ZAYED 2026-11-21: the edge-lean rejection of this episode has been logged (audit, once per episode).
+        self.edge_logged = False
 
 
 class FallPosePolicy:
@@ -511,6 +547,9 @@ class FallPosePolicy:
         self.confirmed = 0
         self.uncertain = 0
         self.errors = 0
+        #: ZAYED 2026-11-21: observations / episodes rejected as a seated lean at the frame edge (no event).
+        self.edge_lean_rejected = 0
+        self.edge_lean_episodes = 0
 
     # ------------------------------------------------------------- observe
     def observe(self, camera_id, track_id, kpts, confs, bbox, observed_at=None,
@@ -559,6 +598,7 @@ class FallPosePolicy:
                 and (trunk is None or trunk <= UPRIGHT_ANGLE_DEG)
                 and aspect is not None and aspect <= UPRIGHT_AR):
             st.last_upright = now
+            st.edge_logged = False
             # ZAYED: and WHERE this person's hips and shoulders were, so a later
             # observation can say how far they have come down since.
             hip, shoulder = m["hip_center"], m["shoulder_center"]
@@ -597,6 +637,25 @@ class FallPosePolicy:
             st.event_sent = False
             return _Result(POSE_CANDIDATE, None,
                            _not_down_reason(torso, trunk, aspect, evidence), m)
+        # ZAYED 2026-11-21: SEATED LEAN AT THE FRAME EDGE - see EDGE_HIP_RISE.
+        if seated_lean_at_edge(bbox, frame_width, evidence):
+            # Audit trail: a fall CANDIDATE rejected before any event exists - no event, no alarm, no
+            # notification. One log line per episode (re-armed when the track is next upright).
+            self.edge_lean_rejected += 1
+            if not st.edge_logged:
+                st.edge_logged = True
+                self.edge_lean_episodes += 1
+                print(f"[FALL-POSE] candidate REJECTED (no event, no alarm) camera={camera_id} track={track_id} "
+                      f"at={now:.1f} rule={POLICY_REVISION} reason=seated_lean_at_frame_edge "
+                      f"torso={torso:.1f} box={[int(v) for v in bbox]} "
+                      f"hip_rise={-evidence['hip_drop_ratio']:.2f} limit={EDGE_HIP_RISE}", flush=True)
+            st.since = None
+            st.state = POSE_CANDIDATE
+            st.event_sent = False
+            return _Result(POSE_CANDIDATE, None,
+                           f"torso {torso:.1f} deg, but the box is cut by the frame edge and the "
+                           f"hips ROSE {-evidence['hip_drop_ratio']:.2f} upright torso lengths since "
+                           f"upright (limit {EDGE_HIP_RISE}) - leaning over at the edge, not down", m)
         m["down_rule"] = "horizontal" if horizontal else "ground"
 
         # §12 temporal confirmation on measured timestamps, never on a frame
@@ -669,4 +728,6 @@ class FallPosePolicy:
                 "fall_pose_confirmed": self.confirmed,
                 "fall_pose_uncertain": self.uncertain,
                 "fall_pose_errors": self.errors,
+                "fall_pose_edge_lean_rejected": self.edge_lean_rejected,
+                "fall_pose_edge_lean_episodes": self.edge_lean_episodes,
                 "fall_pose_tracked": n}
