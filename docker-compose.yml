@@ -78,6 +78,15 @@ services:
       CAMERA_CONFIG_CACHE: /app/runtime/cameras.cache.json
       EVENT_OUTBOX_PATH: /app/runtime/outbox/events.sqlite3
       METRICS_PATH: /app/runtime/metrics.json
+      # --- Cosmos SHADOW test (2026-11-25) ------------------------------------------------------------
+      # One-day test of Cosmos-Reason2-8B beside live CCTV (owner). Every fall / fight / sleeping alarm and every
+      # camera_01 sleeping-shadow candidate is handed to cosmos-worker (profile "cosmos" below) for an independent
+      # verdict written to runtime/cosmos_shadow/ only - it never creates, suppresses, closes or changes an alarm and
+      # never notifies (cosmos_shadow.py).
+      # TURN OFF: set COSMOS_SHADOW_ENABLED to "0" and recreate (docker compose up -d zayed-inference), or without any
+      # restart: touch runtime/cosmos_shadow/off. Free the GPU: docker compose --profile cosmos stop cosmos-vlm cosmos-worker
+      COSMOS_SHADOW_ENABLED: "1"
+      COSMOS_SHADOW_URL: http://cosmos-worker:8090
     volumes:
       - ./:/app:ro
       - ./runtime:/app/runtime:rw
@@ -96,6 +105,85 @@ services:
       options:
         max-size: "50m"
         max-file: "5"
+    networks:
+      - dell_network
+
+  # ===== Cosmos SHADOW test (2026-11-25) - profile "cosmos": NOT started by a plain `docker compose up` =========
+  #   start:  COSMOS_SHADOW_UNTIL=<ISO time> docker compose --profile cosmos up -d cosmos-worker cosmos-vlm
+  #   stop:   docker compose --profile cosmos stop cosmos-vlm cosmos-worker      (CCTV is not touched)
+  # Model server flags as evaluated (ops/vlm_eval_2026-11-16/harness/start_vlm.sh) except ONE request at a time.
+  # No host port; offline; restart "no" so a reboot never brings it back.
+  cosmos-vlm:
+    profiles: ["cosmos"]
+    image: nvcr.io/nvidia/vllm@sha256:654e563e727be1968487d453de0733fb074cb59adf424c779d0f9e7cfcb2b6b6   # 26.05-py3
+    container_name: cosmos-vlm
+    restart: "no"
+    gpus: all
+    shm_size: 8g
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    environment:
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      VLLM_NO_USAGE_STATS: "1"
+      DO_NOT_TRACK: "1"
+    volumes:
+      - /data/models/Cosmos-Reason2-8B:/models/Cosmos-Reason2-8B:ro
+    command: >
+      vllm serve /models/Cosmos-Reason2-8B --served-model-name cosmos-reason2-8b --host 0.0.0.0 --port 8000
+      --gpu-memory-utilization 0.30 --max-model-len 16384 --max-num-seqs 1 --max-num-batched-tokens 8192
+      --limit-mm-per-prompt '{"image": 10, "video": 1}' --seed 0 --kv-cache-memory-bytes 8589934592
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "2"
+    networks:
+      dell_network:
+        aliases: [cosmos-vlm]
+
+  # Receives the alarms from zayed-inference, grabs 7 live frames from MediaMTX (CPU), asks Cosmos, writes
+  # runtime/cosmos_shadow/verdicts.jsonl and samples CCTV / GPU / memory every 5 s into samples.csv
+  # (tools/cosmos_capacity_report.py). The GPU is attached ONLY so nvidia-smi can be sampled; no CUDA work here.
+  cosmos-worker:
+    profiles: ["cosmos"]
+    image: zayed/inference:25.11
+    container_name: cosmos-worker
+    restart: "no"
+    gpus: all
+    user: "1000:983"
+    working_dir: /app
+    entrypoint: ["python3", "/app/cosmos_worker.py"]
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m
+    cpus: 2.0
+    mem_limit: 3g
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      HOME: /tmp
+      PYTHONDONTWRITEBYTECODE: "1"
+      COSMOS_BASE_URL: http://cosmos-vlm:8000
+      COSMOS_SHADOW_UNTIL: "${COSMOS_SHADOW_UNTIL:-}"
+      COSMOS_BRAKE_MIN_FPS: "20"
+      COSMOS_BRAKE_MIN_MEM_GIB: "12"
+      MEDIAMTX_BASE_URL: rtsp://mediamtx:8554
+    volumes:
+      - ./:/app:ro
+      - ./runtime:/app/runtime:ro
+      - ./runtime/cosmos_shadow:/app/runtime/cosmos_shadow:rw
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8090/health',timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "2"
     networks:
       - dell_network
 

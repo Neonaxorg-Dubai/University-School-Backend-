@@ -538,6 +538,17 @@ class SleepingAdapter:
         self._shadow_write({"kind": kind, "camera_id": camera_id, "identity": identity, "reported_track": reported,
                             "observed_at": observed_at, "box": [round(float(v)) for v in box],
                             "armed_live": camera_id in self._enabled, **info}, frame, box)
+        if kind in ("candidate_raise", "hands_veto"):          # ZAYED 2026-11-25: Cosmos shadow test (cosmos_shadow.py)
+            try:
+                import cosmos_shadow
+                cosmos_shadow.notify("sleep_shadow", {"camera_id": camera_id, "event_type": EVENT_TYPE, "shadow_kind": kind,
+                                                      "event_id": f"SLS-{camera_id}-{identity}-{int(time.time())}",
+                                                      "bbox": [round(float(v)) for v in box], "metadata": dict(info),
+                                                      **({"frame_width": int(frame.shape[1]), "frame_height": int(frame.shape[0])}
+                                                         if frame is not None else {})},
+                                     frame, observed_at)
+            except Exception:                                  # noqa: BLE001 - never affects the shadow or the rule
+                pass
 
     def _shadow_heartbeat(self, camera_id):
         if camera_id not in self._shadow:

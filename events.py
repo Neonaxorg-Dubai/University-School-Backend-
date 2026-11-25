@@ -39,6 +39,12 @@ import evidence
 import outbox
 from tracking import PERSON_GROUP, VEHICLE_GROUP
 
+# ZAYED 2026-11-25: one-day Cosmos shadow test (cosmos_shadow.py). COSMOS_SHADOW_ENABLED=0 makes it inert.
+try:
+    import cosmos_shadow
+except Exception:                                       # noqa: BLE001
+    cosmos_shadow = None
+
 
 # ============================================================
 # ZAYED EVENT ABSTRACTION
@@ -768,6 +774,14 @@ class EventPipeline:
 
         if self.sender is None:
             return "disabled"
+
+        # ZAYED 2026-11-25 - Cosmos SHADOW: every path below sends this event; hand a copy of the alarm to the Cosmos
+        # worker for an independent verdict written to files only. notify() never raises and never changes the event.
+        if cosmos_shadow is not None:
+            try:
+                cosmos_shadow.notify("alarm", event, frame, observed_at)
+            except Exception:                                     # noqa: BLE001 - defence in depth
+                pass
 
         if (
             frame is not None
