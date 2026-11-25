@@ -79,7 +79,37 @@ HEAD_FALLBACK_CONF = float(os.getenv("SLEEP_HEAD_FALLBACK_CONF", "0.10"))
 # whose face-hidden head points sat at -0.00..-0.04). 0.03-0.05 kept every genuine gain on the 19 Nov footage,
 # 0.08 lost one. FITTED ON FEW CASES with development (CPU) poses - confirm on the production engine.
 HEAD_FALLBACK_MARGIN = float(os.getenv("SLEEP_HEAD_FALLBACK_MARGIN", "0.05"))
-RULE_REVISION = "zayed-sleep-fallback-chain-2026-11-22"
+# ZAYED 2026-11-25 (fix/cctv-false-alarm-closure) - HANDS-ACTIVE VETO. On 24 Nov camera_01 raised 11 SLEEPING alarms
+# in one afternoon, every one a student WRITING on a worksheet: head bowed below the shoulders, body still - the rule
+# above cannot tell that from sleep. The writing hand moves; a sleeper's hands lie still under the head.
+# Measure, at the live 2-s sampling over the rule's own window: the wrist step between consecutive samples (<= 3 s
+# apart, wrist conf >= SLEEP_WRIST_CONF), LEFT/RIGHT-SWAP TOLERANT (the pose model swaps the two wrists of a person
+# whose hands lie together - best pairing of the two), counted only when it is > SLEEP_HANDS_STEP box heights AND
+# >= SLEEP_HANDS_MIN_PX pixels (keypoint jitter on a ~100 px back-row person is 3-15 px). Veto when the share of
+# counted steps reaches SLEEP_HANDS_SHARE. Calibrated in ops/false_sleep_2026-11-24/CALIBRATION_25NOV.md on the
+# production-engine poses (yolo26l-pose @960):
+#     owner sleep demo 19 Nov, front + back row, 3 phases each   vetoed 0/6   (share 0.04 and 0.14-0.16)
+#     24 Nov writers (9 clips x 4 offsets, 45-s clips)            vetoed 36/36
+#     camera_02 phone/laptop/Case A raises (17 + 20 Nov)          vetoed 19/21 AT the live raise moment, BUT the rule
+#       re-checks every 2 s, so a phone user is raised seconds later once the hands rest: full replay 17 Nov 18 -> 4,
+#       Case A 3 -> 3 (CANDIDATE_BUILD_25NOV.md). Phone users are NOT solved - camera_02 stays off.
+# The 24 Nov measure (0.045 box heights, 20 %, not swap tolerant, fitted on 45-s excerpts) vetoed the back-row demo
+# sleeper over the full 120 s - superseded. LIMITS: the only positives are ONE person STAGING sleep in two seats on
+# one camera (no natural sleeper recorded yet); the pixel floor depends on distance; an acted sleep with moving hands
+# (the 6 Oct demo) is vetoed. SLEEP_HANDS_VETO=0 restores the d9d23f0 decision exactly.
+HANDS_VETO = os.getenv("SLEEP_HANDS_VETO", "1").strip() != "0"
+WRIST_CONF = float(os.getenv("SLEEP_WRIST_CONF", "0.3"))
+HANDS_STEP = float(os.getenv("SLEEP_HANDS_STEP", "0.015"))
+HANDS_MIN_PX = float(os.getenv("SLEEP_HANDS_MIN_PX", "8"))
+HANDS_SHARE = float(os.getenv("SLEEP_HANDS_SHARE", "0.25"))
+HANDS_MAX_GAP = 3.0
+# ZAYED 2026-11-25 - PER-SEAT COOLDOWN. The cooldown above is per identity; when the pose chain / tracker gives the
+# same seated student a new id, the cooldown starts again (24 Nov: one seat raised 4 alarms, ~one per 10 min).
+# A new SLEEPING decision whose box overlaps (IoU >= SLEEP_SEAT_IOU) a box raised on the same camera within
+# SLEEP_SEAT_COOLDOWN_SECONDS is suppressed. 0 disables it (the d9d23f0 behaviour).
+SEAT_IOU = float(os.getenv("SLEEP_SEAT_IOU", "0.30"))
+SEAT_COOLDOWN_SECONDS = float(os.getenv("SLEEP_SEAT_COOLDOWN_SECONDS", str(SLEEP_COOLDOWN_SECONDS)))
+RULE_REVISION = "zayed-sleep-hands-seat-2026-11-25"
 # MATCH_IOU: minimum IoU between main tracker bbox and pose model bbox to associate them.
 # Raised from 0.3 to 0.45 to prevent wrong associations when detector and pose model
 # detect different nearby people. At 0.3, two people standing close can be mismatched.
@@ -108,9 +138,61 @@ POSE_RECONCILE_SECONDS = float(os.getenv("SLEEP_POSE_RECONCILE_SECONDS", "10.0")
 IDENTITY = os.getenv("SLEEP_IDENTITY", "chain").strip().lower()
 CHAIN_IOU = float(os.getenv("SLEEP_CHAIN_IOU", "0.30"))
 CHAIN_GAP = float(os.getenv("SLEEP_CHAIN_GAP", "10.0"))
+# ZAYED 2026-11-25 - SHADOW (LOG-ONLY) CAMERAS. Cameras listed in SLEEP_SHADOW_FILE ({"cameras": ["camera_01"]}) are
+# sampled and judged by this rule exactly like an armed camera, but a decision on a camera that is NOT armed for
+# sleeping on the dashboard never leaves this module: no event, no alarm, no notification. It is written to
+# shadow_<UTC date>.jsonl beside the file, with the person crop under crops/, for review:
+#   candidate_raise  - the rule (with the hands veto and the seat cooldown) would raise;
+#   hands_veto       - d9d23f0 would have raised here, the hands veto stopped it;
+#   seat_suppressed  - d9d23f0 would have raised here (new identity), the seat cooldown stopped it;
+#   heartbeat        - every 10 min per shadow camera: counters, so a silent log is known to be running.
+# The file is re-read every 30 s: deleting it (or an empty list) stops the shadow without a restart.
+SHADOW_FILE = os.getenv("SLEEP_SHADOW_FILE", "/app/runtime/sleep_shadow/cameras.json")
+SHADOW_REFRESH_SECONDS = 30.0
+SHADOW_HEARTBEAT_SECONDS = 600.0
 
 NOSE, L_EYE, R_EYE, L_EAR, R_EAR, L_SHOULDER, R_SHOULDER = 0, 1, 2, 3, 4, 5, 6
+L_WRIST, R_WRIST = 9, 10
 HEAD_POINTS = (NOSE, L_EYE, R_EYE, L_EAR, R_EAR)
+
+
+def wrists_of(kpts, confs):
+    """((lx, ly, lc), (rx, ry, rc)) from one COCO-17 skeleton, for SleepTracker.observe(wrists=...)."""
+    return tuple((float(kpts[w][0]), float(kpts[w][1]), float(confs[w])) for w in (L_WRIST, R_WRIST))
+
+
+def _dist(a, b):
+    return float(np.hypot(a[0] - b[0], a[1] - b[1]))
+
+
+def wrist_steps(samples):
+    """[(t, box_h, wrists|None)] -> [(step / box height, step px)] between consecutive samples <= 3 s apart.
+    Left/right-swap tolerant: when both wrists are confident in both samples, the pairing with the smaller total
+    distance is used (the pose model swaps the wrists of a person whose hands lie together)."""
+    out = []
+    for (ta, ha, wa), (tb, hb, wb) in zip(samples, samples[1:]):
+        if wa is None or wb is None or tb - ta > HANDS_MAX_GAP:
+            continue
+        ok = [wa[i][2] >= WRIST_CONF and wb[i][2] >= WRIST_CONF for i in (0, 1)]
+        if not any(ok):
+            continue
+        if all(ok):
+            straight = (_dist(wa[0], wb[0]), _dist(wa[1], wb[1]))
+            cross = (_dist(wa[0], wb[1]), _dist(wa[1], wb[0]))
+            d = max(straight) if sum(straight) <= sum(cross) else max(cross)
+        else:
+            d = max(_dist(wa[i], wb[i]) for i in (0, 1) if ok[i])
+        out.append((d / max(1.0, (ha + hb) / 2.0), d))
+    return out
+
+
+def hands_share(samples):
+    """Share of wrist steps that count as hand activity (> HANDS_STEP box heights and >= HANDS_MIN_PX px), with the
+    number of steps. (None, 0) when no step could be measured - the veto then does not apply."""
+    steps = wrist_steps(samples)
+    if not steps:
+        return None, 0
+    return sum(1 for f, d in steps if f > HANDS_STEP and d >= HANDS_MIN_PX) / len(steps), len(steps)
 
 
 def head_down(kpts, confs, bbox):
@@ -229,6 +311,10 @@ class SleepFinding:
                 "head_down_fraction": round(self.down_fraction, 2),
                 "movement_fraction": round(self.movement, 3), "duration_seconds": round(self.span, 1),
                 "method": "pose_head_at_shoulder_level_and_still", "rule_revision": RULE_REVISION,
+                "hands_share": (None if getattr(self, "hands_share", None) is None else round(self.hands_share, 3)),
+                "hands_veto": ({"step": HANDS_STEP, "min_px": HANDS_MIN_PX, "share": HANDS_SHARE, "wrist_conf": WRIST_CONF}
+                               if HANDS_VETO else None),
+                "seat_cooldown": ({"iou": SEAT_IOU, "seconds": SEAT_COOLDOWN_SECONDS} if SEAT_COOLDOWN_SECONDS > 0 else None),
                 "identity": IDENTITY, **({"chain_id": self.chain_id} if getattr(self, "chain_id", None) else {}),
                 "semantic_note": "head down and still for a sustained period - posture heuristic, not proof of sleep"}
 
@@ -237,15 +323,20 @@ class SleepTracker:
     """Pure decision state - no threads, no model - so it is testable on synthetic samples."""
 
     def __init__(self):
-        self._samples = {}       # (camera, track) -> deque[(t, down|None, cx, cy, h)]
+        self._samples = {}       # (camera, track) -> deque[(t, down|None, cx, cy, h, bbox, wrists|None)]
         self._last_event = {}
         self._last_seen = {}
+        self._seat_raises = {}   # camera -> [(t, bbox)] of raised decisions (per-seat cooldown)
+        self.hands_vetoed = 0
+        self.seat_suppressed = 0
+        self.last_block = None   # set by _decide when the hands veto / seat cooldown stopped a would-be raise
 
-    def observe(self, camera_id, track_id, bbox, down, now):
+    def observe(self, camera_id, track_id, bbox, down, now, wrists=None):
+        self.last_block = None
         key = (camera_id, track_id)
         cx, cy = (bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0
         samples = self._samples.setdefault(key, deque())
-        samples.append((now, down, cx, cy, max(1.0, bbox[3] - bbox[1])))
+        samples.append((now, down, cx, cy, max(1.0, bbox[3] - bbox[1]), [float(v) for v in bbox[:4]], wrists))
         self._last_seen[key] = now
         while samples and now - samples[0][0] > SLEEP_SECONDS:
             samples.popleft()
@@ -280,24 +371,50 @@ class SleepTracker:
                 print(f"[SLEEP-DECIDE] {key}  BLOCK: too much movement  "
                       f"movement={movement:.3f} / limit={STILL_FRACTION}")
             return None
+        share, n_steps = hands_share([(s[0], s[4], s[6]) for s in samples])
+        if HANDS_VETO and share is not None and share >= HANDS_SHARE:
+            self.hands_vetoed += 1
+            self.last_block = {"reason": "hands_veto", "hands_share": share, "hand_steps": n_steps, "down_fraction": down,
+                               "movement": movement, "span": samples[-1][0] - samples[0][0], "box": samples[-1][5]}
+            if SLEEP_DEBUG:
+                print(f"[SLEEP-DECIDE] {key}  BLOCK: hands active  "
+                      f"share={share:.2f} / veto at {HANDS_SHARE} over {n_steps} steps")
+            return None                                   # samples kept: the window keeps sliding
         last = self._last_event.get(key)
         if last is not None and now - last < SLEEP_COOLDOWN_SECONDS:
             if SLEEP_DEBUG:
                 print(f"[SLEEP-DECIDE] {key}  BLOCK: cooldown  "
                       f"elapsed={now-last:.0f}s / cooldown={SLEEP_COOLDOWN_SECONDS:.0f}s")
             return None
+        box = samples[-1][5]
+        if SEAT_COOLDOWN_SECONDS > 0:
+            seat = [r for r in self._seat_raises.get(key[0], []) if now - r[0] < SEAT_COOLDOWN_SECONDS]
+            hit = next((r for r in seat if _iou(r[1], box) >= SEAT_IOU), None)
+            if hit is not None:
+                self.seat_suppressed += 1
+                self.last_block = {"reason": "seat_suppressed", "hands_share": share, "down_fraction": down,
+                                   "movement": movement, "span": samples[-1][0] - samples[0][0], "box": box,
+                                   "seat_raised_seconds_ago": now - hit[0]}
+                if SLEEP_DEBUG:
+                    print(f"[SLEEP-DECIDE] {key}  BLOCK: seat cooldown  "
+                          f"raised {now-hit[0]:.0f}s ago on this seat / cooldown={SEAT_COOLDOWN_SECONDS:.0f}s")
+                return None
+            seat.append((now, box))
+            self._seat_raises[key[0]] = seat
         self._last_event[key] = now
         span = samples[-1][0] - samples[0][0]
         samples.clear()
         if SLEEP_DEBUG:
             print(f"[SLEEP-DECIDE] {key}  *** SLEEPING TRIGGERED ***  "
-                  f"down={down:.2f}  movement={movement:.3f}  span={span:.1f}s")
-        return {"samples": len(judged), "down_fraction": down, "movement": movement, "span": span}
+                  f"down={down:.2f}  movement={movement:.3f}  span={span:.1f}s  hands={share}")
+        return {"samples": len(judged), "down_fraction": down, "movement": movement, "span": span,
+                "hands_share": share}
 
     def forget_camera(self, camera_id):
         for store in (self._samples, self._last_event, self._last_seen):
             for key in [k for k in store if k[0] == camera_id]:
                 del store[key]
+        self._seat_raises.pop(camera_id, None)
 
     def prune(self, now):
         for key in [k for k, t in self._last_seen.items() if now - t > TRACK_FORGET_SECONDS]:
@@ -305,6 +422,12 @@ class SleepTracker:
             self._samples.pop(key, None)
         for key in [k for k, t in self._last_event.items() if now - t > SLEEP_COOLDOWN_SECONDS]:
             del self._last_event[key]
+        for cam in list(self._seat_raises):
+            kept = [r for r in self._seat_raises[cam] if now - r[0] < SEAT_COOLDOWN_SECONDS]
+            if kept:
+                self._seat_raises[cam] = kept
+            else:
+                del self._seat_raises[cam]
 
 
 class SleepingAdapter:
@@ -329,21 +452,120 @@ class SleepingAdapter:
         self._acquired = False
         self.submitted = self.dropped = self.processed = self.errors = self.raised = self.no_pose = 0
         self.judged = self.head_down_samples = 0
+        self._shadow = frozenset()
+        self._shadow_next_check = 0.0
+        self._shadow_logged = {}     # (camera, kind, identity) -> wall time of the last record (one per cooldown)
+        self._shadow_beat = {}
+        self.shadow_records = 0
+        self._refresh_shadow(force=True, start=False)   # the worker starts on the first config / submit
+
+    def _refresh_shadow(self, force=False, start=True):
+        """Re-read SLEEP_SHADOW_FILE at most every SHADOW_REFRESH_SECONDS. Never raises."""
+        now = time.monotonic()
+        if not force and now < self._shadow_next_check:
+            return
+        self._shadow_next_check = now + SHADOW_REFRESH_SECONDS
+        try:
+            import json
+            cams = frozenset()
+            if SHADOW_FILE and os.path.exists(SHADOW_FILE):
+                with open(SHADOW_FILE) as handle:
+                    cams = frozenset(str(c) for c in (json.load(handle).get("cameras") or []))
+        except Exception as exc:                          # noqa: BLE001 - a bad file means no shadow, never a crash
+            cams = frozenset()
+            self._log(f"[SLEEPING] shadow file unreadable ({type(exc).__name__}: {exc}) - shadow off")
+        if cams != self._shadow:
+            self._log(f"[SLEEPING] shadow (log-only) cameras: {sorted(cams) or 'none'}")
+            self._shadow = cams
+            if cams and start:
+                self._ensure_running()
+
+    def _ensure_running(self):
+        if not (self._enabled or self._shadow):
+            return
+        if not self._acquired:
+            self._pose.acquire()
+            self._acquired = True
+        if self._thread is None or not self._thread.is_alive():
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="sleeping", daemon=True)
+            self._thread.start()
+
+    def _shadow_write(self, record, frame=None, box=None):
+        """Append one shadow record (and the person crop) under the shadow directory. Never raises."""
+        try:
+            import json
+            base = os.path.dirname(SHADOW_FILE)
+            wall = time.time()
+            day = time.strftime("%Y%m%d", time.gmtime(wall))
+            record = {"wall_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(wall)), "rule_revision": RULE_REVISION,
+                      **record}
+            if frame is not None and box is not None:
+                import evidence
+                cut = evidence.crop_bbox(frame, box)
+                if cut:
+                    rel = os.path.join("crops", day, f"{time.strftime('%H%M%S', time.gmtime(wall))}_{record['kind']}_"
+                                       f"{record.get('camera_id')}_{record.get('identity')}.jpg")
+                    os.makedirs(os.path.join(base, "crops", day), exist_ok=True)
+                    with open(os.path.join(base, rel), "wb") as handle:
+                        handle.write(cut[0])
+                    record["crop"] = rel
+            with open(os.path.join(base, f"shadow_{day}.jsonl"), "a") as handle:
+                handle.write(json.dumps(record, default=float) + "\n")
+            self.shadow_records += 1
+        except Exception as exc:                          # noqa: BLE001
+            self.errors += 1
+            self._log(f"[SLEEPING] shadow write failed (contained): {type(exc).__name__}: {exc}")
+
+    def _shadow_decision(self, camera_id, identity, reported, box, frame, observed_at, decision):
+        """Shadow record for this sample: a candidate raise, or a d9d23f0 raise the veto / seat cooldown stopped."""
+        if camera_id not in self._shadow:
+            return
+        if decision:
+            kind, info = "candidate_raise", {k: decision.get(k) for k in ("samples", "down_fraction", "movement", "span",
+                                                                          "hands_share")}
+        elif self._tracker.last_block:
+            info = dict(self._tracker.last_block)
+            kind = info.pop("reason")
+            box = info.pop("box", box)
+            last = self._shadow_logged.get((camera_id, kind, identity))
+            if last is not None and time.time() - last < SLEEP_COOLDOWN_SECONDS:
+                return                                    # d9d23f0 would not re-raise this identity inside its cooldown
+        else:
+            return
+        self._shadow_logged[(camera_id, kind, identity)] = time.time()
+        self._log(f"[SLEEPING-SHADOW] {camera_id} {identity} {kind} hands={info.get('hands_share')}")
+        self._shadow_write({"kind": kind, "camera_id": camera_id, "identity": identity, "reported_track": reported,
+                            "observed_at": observed_at, "box": [round(float(v)) for v in box],
+                            "armed_live": camera_id in self._enabled, **info}, frame, box)
+
+    def _shadow_heartbeat(self, camera_id):
+        if camera_id not in self._shadow:
+            return
+        wall = time.time()
+        if wall - self._shadow_beat.get(camera_id, 0.0) < SHADOW_HEARTBEAT_SECONDS:
+            return
+        self._shadow_beat[camera_id] = wall
+        cutoff = wall - 2 * SLEEP_COOLDOWN_SECONDS
+        self._shadow_logged = {k: t for k, t in self._shadow_logged.items() if t >= cutoff}
+        self._shadow_write({"kind": "heartbeat", "camera_id": camera_id, **self.stats()})
 
     def set_enabled_cameras(self, camera_ids):
         wanted = frozenset(camera_ids or ())
         with self._lock:
             self._enabled = wanted
-        if wanted and not self._acquired:
+        self._refresh_shadow()
+        if (wanted or self._shadow) and not self._acquired:
             self._pose.acquire()
             self._acquired = True
-        if wanted and (self._thread is None or not self._thread.is_alive()):
+        if (wanted or self._shadow) and (self._thread is None or not self._thread.is_alive()):
             self._stop.clear()
             self._thread = threading.Thread(target=self._run, name="sleeping", daemon=True)
             self._thread.start()
 
     def submit(self, camera_id, frame, tracks, observed_at, frame_id, frame_width, frame_height, simulated_now=None):
-        if camera_id not in self._enabled or not tracks:
+        self._refresh_shadow()
+        if (camera_id not in self._enabled and camera_id not in self._shadow) or not tracks:
             return False
         now = simulated_now if simulated_now is not None else time.monotonic()
         if now < self._next_sample.get(camera_id, 0.0):
@@ -375,6 +597,7 @@ class SleepingAdapter:
     def _process(self, camera_id, frame, tracks, observed_at, frame_id, frame_width, frame_height):
         result = self._pose.get_or_infer(camera_id, frame_id, frame)
         self.processed += 1
+        self._shadow_heartbeat(camera_id)
         if result is None or result.boxes is None or result.keypoints is None or len(result.boxes) == 0:
             self.no_pose += 1
             return
@@ -412,11 +635,14 @@ class SleepingAdapter:
             if down is not None:
                 self.judged += 1
                 self.head_down_samples += int(down)
-            decision = self._tracker.observe(camera_id, track_id, bbox, down, observed_at)
-            if decision:
+            decision = self._tracker.observe(camera_id, track_id, bbox, down, observed_at,
+                                             wrists=wrists_of(kpts, confs))
+            self._shadow_decision(camera_id, track_id, track_id, bbox, frame, observed_at, decision)
+            if decision and camera_id in self._enabled:   # a shadow-only camera never raises
                 finding = SleepFinding(camera_id, track_id, bbox, frame, frame_width, frame_height,
                                        observed_at, decision["samples"], decision["down_fraction"],
                                        decision["movement"], decision["span"])
+                finding.hands_share = decision.get("hands_share")
                 try:
                     self._results.put_nowait(finding)
                     self.raised += 1
@@ -447,17 +673,21 @@ class SleepingAdapter:
             if down is not None:
                 self.judged += 1
                 self.head_down_samples += int(down)
-            decision = self._tracker.observe(camera_id, best["id"], box, down, observed_at)
-            if decision:
+            decision = self._tracker.observe(camera_id, best["id"], box, down, observed_at,
+                                             wrists=wrists_of(kxy[i], kcf[i]))
+            if decision or self._tracker.last_block:
                 reported, r_iou = best["id"], MATCH_IOU            # the detector's track id when one matches
                 for track_id, tbox in tracks:
                     v = _iou(tbox, box)
                     if v >= r_iou:
                         reported, r_iou = track_id, v
+                self._shadow_decision(camera_id, best["id"], reported, box, frame, observed_at, decision)
+            if decision and camera_id in self._enabled:   # a shadow-only camera never raises
                 finding = SleepFinding(camera_id, reported, box, frame, frame_width, frame_height, observed_at,
                                        decision["samples"], decision["down_fraction"], decision["movement"],
                                        decision["span"])
                 finding.chain_id = best["id"]
+                finding.hands_share = decision.get("hands_share")
                 try:
                     self._results.put_nowait(finding)
                     self.raised += 1
@@ -490,5 +720,7 @@ class SleepingAdapter:
         return {"cameras": sorted(self._enabled), "identity": IDENTITY, "submitted": self.submitted, "processed": self.processed,
                 "judged": self.judged, "head_down_samples": self.head_down_samples, "no_pose": self.no_pose,
                 "raised": self.raised, "dropped": self.dropped, "errors": self.errors,
+                "hands_vetoed": self._tracker.hands_vetoed, "seat_suppressed": self._tracker.seat_suppressed,
+                "shadow_cameras": sorted(self._shadow), "shadow_records": self.shadow_records,
                 "queue_depth": self._queue.qsize()}
 
