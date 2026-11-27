@@ -15,6 +15,15 @@ Stops making requests (keeps sampling) when:  runtime/cosmos_shadow/off exists |
 the BRAKE trips (CCTV below COSMOS_BRAKE_MIN_FPS, prediction failures rising, or MemAvailable below the floor).
 
 HTTP (dell_network only, no host port):  POST /alarm   GET /health
+27 Nov additions (owner: "go ahead with A and B"):
+  A  COSMOS_MODE=lean - the SAME validated prompt and schema, but generation stops right after the verdict (it is the first
+     JSON field, so the answer is the one the full request would give on the same frames; ~10 output tokens instead of
+     ~150), and fewer / smaller frames (COSMOS_LEAN_FRAMES, COSMOS_LEAN_WIDTH; these change the input and were evaluated
+     separately, ops/cosmos_lean_headroom_2026-11-27).
+  B  COSMOS_HEADROOM=1 - frames are captured AT the alarm (CPU only), the GPU request waits until CCTV has headroom:
+     every sample in the last COSMOS_HEADROOM_SECONDS (and since the previous request ended) has CCTV FPS >=
+     COSMOS_HEADROOM_MIN_FPS and GPU utilisation <= COSMOS_HEADROOM_MAX_GPU. Not judged within COSMOS_MAX_WAIT s ->
+     skipped "no_headroom" (CCTV first).
 Prompts: copied from the validated evaluation scripts (ops/false_fall_2026-11-25/cosmos/vlm_check.py posture-shadow-v1
 / fight-shadow-v1; ops/false_sleep_2026-11-24/cosmos_demo/vlm_check.py sleep-detect-fullframe-v1).
 """
@@ -23,11 +32,13 @@ import csv
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -62,6 +73,18 @@ QUEUE_SIZE = int(os.getenv("COSMOS_QUEUE", "10"))
 SAMPLE_SECONDS = float(os.getenv("COSMOS_SAMPLE_SECONDS", "5"))
 STALE_SECONDS = float(os.getenv("COSMOS_STALE_SECONDS", "300"))   # an alarm older than this is not judged "as current"
 WIDTH = 1296
+MODE = os.getenv("COSMOS_MODE", "full").strip().lower()                 # full | lean
+LEAN_FRAMES = int(os.getenv("COSMOS_LEAN_FRAMES", "4"))                 # alarm frame + (LEAN_FRAMES - 1) live frames
+LEAN_INTERVAL = float(os.getenv("COSMOS_LEAN_INTERVAL", "4.0"))         # keeps about the same time span as 8 x 2 s
+LEAN_WIDTH = int(os.getenv("COSMOS_LEAN_WIDTH", "1296"))
+LEAN_MAX_TOKENS = int(os.getenv("COSMOS_LEAN_MAX_TOKENS", "16"))
+HEADROOM = os.getenv("COSMOS_HEADROOM", "0") == "1"
+HEADROOM_MIN_FPS = float(os.getenv("COSMOS_HEADROOM_MIN_FPS", "29.0"))
+HEADROOM_MAX_GPU = float(os.getenv("COSMOS_HEADROOM_MAX_GPU", "60"))
+HEADROOM_SECONDS = float(os.getenv("COSMOS_HEADROOM_SECONDS", "30"))
+HEADROOM_MIN_SAMPLES = int(os.getenv("COSMOS_HEADROOM_MIN_SAMPLES", "3"))
+MAX_WAIT = float(os.getenv("COSMOS_MAX_WAIT", "900"))
+PENDING_MAX = int(os.getenv("COSMOS_PENDING_MAX", "50"))
 
 # ---------------------------------------------------------------- prompts (validated; do not edit without re-evaluating)
 CELLS = [f"{r}-{c}" for r in ("top", "middle", "bottom") for c in ("left", "centre", "right")]
@@ -131,17 +154,23 @@ def prompt_text(family, n, span):
             "sitting, standing or walking).\n- explanation: one or two sentences.")
 
 
-def body_for(family, frames):
+def body_for(family, frames, mode=None):
+    """mode "lean": same prompt and schema; stop at the first "," - i.e. right after the verdict, which is the first
+    property of every schema, so greedy decoding gives the full request's answer for the same frames."""
+    mode = mode or MODE
     span = -frames[0]["t_rel"] if frames else 0.0
     parts = [{"type": "text", "text": prompt_text(family, len(frames), span)}]
     for i, f in enumerate(frames):
         parts += [{"type": "text", "text": f"Frame {i + 1} (t = {f['t_rel']:+.1f} s):"},
                   {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(f["jpeg"]).decode()}}]
-    return {"model": MODEL, "temperature": 0, "top_p": 1, "seed": 0, "max_tokens": MAX_TOKENS, "stream": True,
+    body = {"model": MODEL, "temperature": 0, "top_p": 1, "seed": 0, "max_tokens": MAX_TOKENS, "stream": True,
             "stream_options": {"include_usage": True},
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": parts}],
             "response_format": {"type": "json_schema",
                                 "json_schema": {"name": "alarm_verdict", "schema": SCHEMA[family], "strict": True}}}
+    if mode == "lean":
+        body.update(max_tokens=LEAN_MAX_TOKENS, stop=[","])
+    return body
 
 
 def call(body, timeout_s=REQUEST_TIMEOUT, post=None):
@@ -176,15 +205,37 @@ def call(body, timeout_s=REQUEST_TIMEOUT, post=None):
         return {"status": "error", "error": f"{type(exc).__name__}: {exc}"[:300], "wall_s": round(time.time() - t0, 3)}
 
 
+_PREFIX = {f: re.compile(r'^\s*\{\s*"%s"\s*:\s*"([a-z_]+)"\s*$' % k) for f, k in ANSWER_KEY.items()}
+
+
 def parse(family, res):
     obj = None
+    text = res.get("text") or ""
     try:
-        obj = json.loads(res.get("text") or "")
+        obj = json.loads(text)
     except (TypeError, ValueError):
-        pass
+        m = _PREFIX[family].match(text)                     # lean: '{"violence": "none"' stopped at the ","
+        if m and res.get("finish_reason") == "stop":
+            obj = {ANSWER_KEY[family]: m.group(1), "_verdict_only": True}
     answer = obj.get(ANSWER_KEY[family]) if isinstance(obj, dict) else None
     ok = res.get("status") == "ok" and res.get("finish_reason") != "length" and answer in VALID[family]
     return (answer if ok else "verification_failed"), obj
+
+
+def resize_jpeg(jpeg, width):
+    """Downscale a JPEG to `width` (never upscale). Returns the input unchanged if it cannot be decoded."""
+    try:
+        import cv2
+        import numpy as np
+        img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        if img is None or img.shape[1] <= width:
+            return jpeg
+        h = int(round(img.shape[0] * width / img.shape[1] / 2.0)) * 2
+        ok, buf = cv2.imencode(".jpg", cv2.resize(img, (width, h), interpolation=cv2.INTER_AREA),
+                               [cv2.IMWRITE_JPEG_QUALITY, 90])
+        return buf.tobytes() if ok else jpeg
+    except Exception:                                          # noqa: BLE001
+        return jpeg
 
 
 def grid_cell(bbox, w, h):
@@ -241,6 +292,25 @@ def brake_reason(metrics, mem, last_failures, now=None):
     return None
 
 
+def headroom_reason(history, now, since=0.0, min_fps=None, max_gpu=None, seconds=None, min_samples=None):
+    """B: None when CCTV has had headroom for the whole window, else why not. history: [(t, fps, gpu_util)]; only
+    samples after `since` (the end of the previous Cosmos request) count, so each request waits for CCTV to recover."""
+    min_fps = HEADROOM_MIN_FPS if min_fps is None else min_fps
+    max_gpu = HEADROOM_MAX_GPU if max_gpu is None else max_gpu
+    seconds = HEADROOM_SECONDS if seconds is None else seconds
+    min_samples = HEADROOM_MIN_SAMPLES if min_samples is None else min_samples
+    win = [h for h in history if h[0] >= max(now - seconds, since)]
+    if len(win) < min_samples:
+        return f"waiting for {min_samples} samples ({len(win)})"
+    low = [h[1] for h in win if h[1] is None or h[1] < min_fps]
+    if low:
+        return f"cctv fps {min(x or 0 for x in low)} < {min_fps}"
+    busy = [h[2] for h in win if h[2] is None or h[2] > max_gpu]
+    if busy:
+        return f"gpu util {max(x or 999 for x in busy)} > {max_gpu}"
+    return None
+
+
 # ---------------------------------------------------------------- frames
 def camera_url(camera_id, cache=CAMERA_CACHE):
     try:
@@ -287,6 +357,12 @@ class Worker:
         self._gate = threading.Lock()          # ONE Cosmos request at a time, whatever calls process()
         self.counts = {"received": 0, "done": 0, "skipped": 0, "failed": 0, "duplicate": 0, "queue_full": 0}
         self.last_failures = None
+        self.mode = MODE
+        self.headroom = HEADROOM
+        self.history = deque(maxlen=720)        # (t, cctv fps, gpu util) from the sampler, for the headroom rule
+        self.pending = deque()                  # captured jobs waiting for headroom (B)
+        self.last_request_end = 0.0
+        self.counts.update(no_headroom=0, pending_full=0)
         os.makedirs(os.path.join(out, "frames"), exist_ok=True)
 
     def off(self):
@@ -325,37 +401,47 @@ class Worker:
                                     int((job.get("frame_height") or 0) * float(job.get("frame_scale") or 1))),
             "shadow_kind": (job.get("metadata") or {}).get("shadow_kind") or job.get("shadow_kind")}
 
-    def process(self, job):
+    def _gate_reason(self, job):
+        return ("off file present" if self.off() else
+                "deadline passed" if self.until and self.clock() > self.until else None)
+
+    def capture(self, job):
+        """Frames for one alarm: the alarm frame from the hook plus live frames grabbed NOW (CPU decode), or the frames
+        a replay job carries. Returns the prepared job, or None after recording why not."""
         base = self._base(job)
-        why = ("off file present" if self.off() else
-               "deadline passed" if self.until and self.clock() > self.until else
-               "alarm too old" if self.clock() - float(job.get("received_at") or self.clock()) > STALE_SECONDS else None)
-        metrics, mem = self.metrics_fn(), self.mem_fn()
-        why = why or brake_reason(metrics, mem, self.last_failures, self.clock())
-        if metrics is not None:
-            self.last_failures = int(metrics.get("predict_failures_total", 0))
-        if why:
-            self.counts["skipped"] += 1
-            self.record(base | {"status": "skipped", "reason": why})
-            return
+        lean = self.mode == "lean"
         frames, fdir = [], os.path.join(self.out, "frames", str(job["event_id"]).replace("/", "_"))
         os.makedirs(fdir, exist_ok=True)
-        if job.get("frame_jpeg_b64"):
-            j = base64.b64decode(job["frame_jpeg_b64"])
-            frames.append((float(job.get("observed_at") or job.get("hooked_at") or self.clock()), j))
         t_grab = self.clock()
-        frames += self.grab_fn(camera_url(job.get("camera_id")))
+        if job.get("frames_jpeg_b64"):                              # replay / test job: frames supplied
+            ts = job.get("frames_t") or list(range(len(job["frames_jpeg_b64"])))
+            frames = [(float(t), base64.b64decode(b)) for t, b in zip(ts, job["frames_jpeg_b64"])]
+        else:
+            if job.get("frame_jpeg_b64"):
+                j = base64.b64decode(job["frame_jpeg_b64"])
+                frames.append((float(job.get("observed_at") or job.get("hooked_at") or self.clock()), j))
+            if lean:
+                frames += self.grab_fn(camera_url(job.get("camera_id")), n=max(0, LEAN_FRAMES - len(frames)),
+                                       interval=LEAN_INTERVAL)
+            else:
+                frames += self.grab_fn(camera_url(job.get("camera_id")))
         grab_s = round(self.clock() - t_grab, 2)
+        if lean:
+            frames = [(t, resize_jpeg(j, LEAN_WIDTH)) for t, j in frames]
         if not frames:
             self.counts["failed"] += 1
             self.record(base | {"status": "failed", "reason": "no frames", "grab_s": grab_s})
-            return
+            return None
         last = frames[-1][0]
         items = []
         for i, (t, j) in enumerate(frames):
             with open(os.path.join(fdir, f"f{i + 1:02d}.jpg"), "wb") as fh:
                 fh.write(j)
             items.append({"t_rel": round(t - last, 1), "jpeg": j})
+        return {"job": job, "base": base, "items": items, "fdir": fdir, "grab_s": grab_s, "captured_at": self.clock()}
+
+    def judge(self, prep, waited_s=None):
+        job, base, items, fdir = prep["job"], prep["base"], prep["items"], prep["fdir"]
         family = job["family"]
         with self._gate:
             m0 = self.metrics_fn()
@@ -365,21 +451,112 @@ class Worker:
                 self.busy = job["event_id"]
             t0 = self.clock()
             try:
-                res = self.call_fn(body_for(family, items))
+                res = self.call_fn(body_for(family, items, self.mode))
             finally:
                 with self._lock:
                     self._active -= 1
                     self.busy = None
             t1 = self.clock()
+            self.last_request_end = t1
         answer, obj = parse(family, res)
         ok = answer != "verification_failed"
         self.counts["done" if ok else "failed"] += 1
         self.record(base | {"status": "done" if ok else "failed", "prompt_version": PROMPT_VERSION[family], "model": MODEL,
-                            "n_frames": len(items), "frame_t_rel": [f["t_rel"] for f in items], "grab_s": grab_s,
+                            "mode": self.mode, "headroom": self.headroom, "waited_s": waited_s,
+                            "n_frames": len(items), "frame_t_rel": [f["t_rel"] for f in items], "grab_s": prep["grab_s"],
                             "request_start": t0, "request_end": t1, "latency_s": res.get("wall_s"), "ttft_s": res.get("ttft_s"),
                             "usage": res.get("usage"), "finish_reason": res.get("finish_reason"), "call_status": res.get("status"),
                             "error": res.get("error"), "answer": answer, "parsed": obj, "raw": res.get("text"),
                             "cctv_before": _cctv(m0), "frames_dir": os.path.relpath(fdir, self.out)})
+
+    def _brake(self):
+        metrics, mem = self.metrics_fn(), self.mem_fn()
+        why = brake_reason(metrics, mem, self.last_failures, self.clock())
+        if metrics is not None:
+            self.last_failures = int(metrics.get("predict_failures_total", 0))
+        return why
+
+    def process(self, job):
+        """Synchronous path (COSMOS_HEADROOM=0): checks, capture, then one request now."""
+        base = self._base(job)
+        why = self._gate_reason(job) or (
+            "alarm too old" if self.clock() - float(job.get("received_at") or self.clock()) > STALE_SECONDS else None)
+        why = why or self._brake()
+        if why:
+            self.counts["skipped"] += 1
+            self.record(base | {"status": "skipped", "reason": why})
+            return
+        prep = self.capture(job)
+        if prep:
+            self.judge(prep)
+
+    # ---- B: capture now, judge when CCTV has headroom
+    def capture_one(self, job):
+        why = self._gate_reason(job)
+        if why:
+            self.counts["skipped"] += 1
+            self.record(self._base(job) | {"status": "skipped", "reason": why})
+            return
+        prep = self.capture(job)
+        if prep is None:
+            return
+        with self._lock:
+            if len(self.pending) >= PENDING_MAX:
+                self.counts["pending_full"] += 1
+                self.record(prep["base"] | {"status": "skipped", "reason": "pending_full"})
+                return
+            self.pending.append(prep)
+
+    def judge_step(self):
+        """One scheduling decision. Returns what happened (for tests / logs)."""
+        with self._lock:
+            if not self.pending:
+                return "idle"
+            prep = self.pending[0]
+        now = self.clock()
+        waited = now - float(prep["job"].get("received_at") or prep["captured_at"])
+        gate = self._gate_reason(prep["job"])
+        if gate or waited > MAX_WAIT:
+            with self._lock:
+                self.pending.popleft()
+            key = "skipped" if gate else "no_headroom"
+            self.counts[key] += 1
+            self.record(prep["base"] | {"status": "skipped", "reason": gate or f"no_headroom within {MAX_WAIT:.0f} s",
+                                        "waited_s": round(waited, 1)})
+            return key
+        why = headroom_reason(list(self.history), now, since=self.last_request_end) or self._brake()
+        if why:
+            prep["last_wait_reason"] = why
+            return "wait"
+        with self._lock:
+            self.pending.popleft()
+        self.judge(prep, waited_s=round(waited, 1))
+        return "judged"
+
+    def run_headroom(self):
+        threading.Thread(target=self._judge_loop, name="judge", daemon=True).start()
+        while True:
+            job = self.q.get()
+            try:
+                self.capture_one(job)
+            except Exception as exc:                           # noqa: BLE001
+                self.counts["failed"] += 1
+                self.record(self._base(job) | {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"[:300]})
+
+    def _judge_loop(self):
+        while True:
+            try:
+                r = self.judge_step()
+            except Exception as exc:                           # noqa: BLE001
+                print(f"[COSMOS-WORKER] judge failed: {exc}", flush=True)
+                with self._lock:
+                    prep = self.pending.popleft() if self.pending else None
+                if prep:
+                    self.counts["failed"] += 1
+                    self.record(prep["base"] | {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"[:300]})
+                r = "error"
+            if r in ("idle", "wait", "error"):
+                time.sleep(2.0)
 
     def run(self):
         while True:
@@ -394,6 +571,12 @@ class Worker:
         m, mem = self.metrics_fn() or {}, self.mem_fn()
         u, t, p = gpu_util()
         cams = m.get("cameras") or {}
+        try:
+            fresh = m and self.clock() - float(m.get("at", 0)) <= 30
+            self.history.append((self.clock(), float(m["inferred_fps_total"]) if fresh else None,
+                                 float(u) if u not in ("", None) else None))
+        except (KeyError, TypeError, ValueError):
+            self.history.append((self.clock(), None, None))
         return {"t": round(self.clock(), 1), "busy": int(self.busy is not None), "job": self.busy or "",
                 "cctv_fps": m.get("inferred_fps_total", ""), "infer_p50": m.get("inference_ms_p50", ""),
                 "infer_p95": m.get("inference_ms_p95", ""), "predict_failures": m.get("predict_failures_total", ""),
@@ -403,7 +586,7 @@ class Worker:
                 "gpu_util": u, "gpu_temp": t, "gpu_power": p,
                 "mem_available_gib": round(mem.get("MemAvailable", 0), 2),
                 "swap_used_gib": round(mem.get("SwapTotal", 0) - mem.get("SwapFree", 0), 2),
-                "off": int(self.off()), "queue": self.q.qsize()}
+                "off": int(self.off()), "queue": self.q.qsize(), "pending": len(self.pending)}
 
     def sampler(self):
         path = os.path.join(self.out, "samples.csv")
@@ -425,8 +608,12 @@ class Worker:
             model = requests.get(f"{BASE_URL}/health", timeout=3).status_code == 200
         except Exception:                                      # noqa: BLE001
             model = False
+        with self._lock:
+            pend = [{"event_id": p["job"].get("event_id"), "waiting_s": round(self.clock() - p["captured_at"], 1),
+                     "why": p.get("last_wait_reason")} for p in self.pending]
         return {"ok": True, "model_ready": model, "busy": self.busy, "queue": self.q.qsize(), "off": self.off(),
-                "until": self.until, "counts": self.counts, "active_max": self.active_max}
+                "until": self.until, "counts": self.counts, "active_max": self.active_max, "mode": self.mode,
+                "headroom": self.headroom, "pending": pend}
 
 
 def _cctv(m):
@@ -467,9 +654,13 @@ def serve(worker, port=PORT):
 def main():
     w = Worker()
     print(f"[COSMOS-WORKER] start: model {MODEL} at {BASE_URL}; out {OUT}; until {UNTIL}; brake fps<{BRAKE_MIN_FPS} "
-          f"mem<{BRAKE_MIN_MEM_GIB} GiB; {GRAB_FRAMES} live frames {GRAB_INTERVAL} s apart; shadow only", flush=True)
+          f"mem<{BRAKE_MIN_MEM_GIB} GiB; mode {MODE}"
+          + (f" ({LEAN_FRAMES} frames, width {LEAN_WIDTH}, stop after verdict)" if MODE == "lean" else
+             f" ({GRAB_FRAMES} live frames {GRAB_INTERVAL} s apart)")
+          + (f"; headroom: fps>={HEADROOM_MIN_FPS} gpu<={HEADROOM_MAX_GPU}% for {HEADROOM_SECONDS:.0f} s, max wait "
+             f"{MAX_WAIT:.0f} s" if HEADROOM else "; no headroom wait") + "; shadow only", flush=True)
     threading.Thread(target=w.sampler, name="sampler", daemon=True).start()
-    threading.Thread(target=w.run, name="executor", daemon=True).start()
+    threading.Thread(target=w.run_headroom if HEADROOM else w.run, name="executor", daemon=True).start()
     serve(w).serve_forever()
 
 

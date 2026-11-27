@@ -146,5 +146,111 @@ class Worker(unittest.TestCase):
         self.assertEqual(row["swap_used_gib"], 1.0)
 
 
+class Lean(unittest.TestCase):
+    """A (27 Nov): same prompt + schema, stop right after the verdict; fewer frames."""
+
+    def test_lean_body_keeps_prompt_and_schema_and_stops_after_verdict(self):
+        frames = [{"t_rel": -6.0, "jpeg": JPEG}, {"t_rel": 0.0, "jpeg": JPEG}]
+        full, lean = W.body_for("fight", frames, "full"), W.body_for("fight", frames, "lean")
+        self.assertEqual(full["messages"], lean["messages"])
+        self.assertEqual(full["response_format"], lean["response_format"])
+        self.assertEqual((lean["stop"], lean["max_tokens"]), ([","], W.LEAN_MAX_TOKENS))
+        self.assertNotIn("stop", full)
+
+    def test_verdict_prefix_is_parsed_only_when_stopped(self):
+        for fam, key, ans in (("fight", "violence", "none"), ("fall", "any_fallen", "yes"), ("sleep", "any_asleep", "no")):
+            ok = {"status": "ok", "text": '{"%s": "%s"' % (key, ans), "finish_reason": "stop"}
+            self.assertEqual(W.parse(fam, ok)[0], ans)
+            self.assertEqual(W.parse(fam, dict(ok, finish_reason="length"))[0], "verification_failed")
+            self.assertEqual(W.parse(fam, dict(ok, text='{"%s": "maybe"' % key))[0], "verification_failed")
+        self.assertEqual(W.parse("fight", reply("fight", "fight"))[0], "fight")      # full replies still parse
+
+    def test_lean_capture_grabs_fewer_frames(self):
+        d = tempfile.mkdtemp()
+        grabs = []
+
+        def grab(url, n=W.GRAB_FRAMES, interval=W.GRAB_INTERVAL):
+            grabs.append((n, interval))
+            return fake_grab(url, n, interval)
+        w = W.Worker(out=d, call_fn=lambda b: reply("fall", "no"), grab_fn=grab, metrics_fn=metrics, mem_fn=lambda: MEM)
+        w.mode = "lean"
+        w.submit(job())
+        prep = w.capture(w.q.get())
+        self.assertEqual(len(prep["items"]), W.LEAN_FRAMES)
+        self.assertEqual(grabs, [(W.LEAN_FRAMES - 1, W.LEAN_INTERVAL)])
+
+    def test_resize_never_fails_on_bad_jpeg(self):
+        self.assertEqual(W.resize_jpeg(b"not a jpeg", 640), b"not a jpeg")
+
+
+class Headroom(unittest.TestCase):
+    """B (27 Nov): capture at the alarm, judge only when CCTV has headroom, give up after MAX_WAIT."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.now = [1000.0]
+        self.calls = []
+        self.w = W.Worker(out=self.dir, call_fn=lambda b: self.calls.append(1) or reply("fall", "no"), grab_fn=fake_grab,
+                          metrics_fn=lambda: dict(GOOD_METRICS, at=self.now[0]), mem_fn=lambda: MEM,
+                          clock=lambda: self.now[0])
+        self.w.headroom = True
+
+    def feed(self, fps, gpu, n=6, step=5.0):
+        for _ in range(n):
+            self.now[0] += step
+            self.w.history.append((self.now[0], fps, gpu))
+
+    def records(self):
+        with open(os.path.join(self.dir, "verdicts.jsonl")) as fh:
+            return [json.loads(l) for l in fh]
+
+    def test_rule(self):
+        h = [(t, 29.6, 30.0) for t in range(0, 31, 5)]
+        self.assertIsNone(W.headroom_reason(h, 30, min_fps=29, max_gpu=60, seconds=30, min_samples=3))
+        self.assertIn("fps", W.headroom_reason(h + [(31, 27.0, 30.0)], 31, min_fps=29, max_gpu=60, seconds=30, min_samples=3))
+        self.assertIn("gpu", W.headroom_reason(h + [(31, 29.6, 80.0)], 31, min_fps=29, max_gpu=60, seconds=30, min_samples=3))
+        self.assertIn("samples", W.headroom_reason(h, 30, since=29, min_fps=29, max_gpu=60, seconds=30, min_samples=3))
+        self.assertIn("fps", W.headroom_reason(h + [(31, None, 30.0)], 31, min_fps=29, max_gpu=60, seconds=30, min_samples=3))
+
+    def test_waits_in_class_then_judges_when_quiet(self):
+        self.w.submit(job())
+        self.w.capture_one(self.w.q.get())
+        self.assertEqual(len(self.w.pending), 1)
+        self.feed(26.5, 55.0)
+        self.assertEqual(self.w.judge_step(), "wait")
+        self.assertEqual(self.calls, [])
+        self.feed(29.6, 25.0, n=5)
+        self.assertEqual(self.w.judge_step(), "wait")             # the 30-s window still holds a class sample
+        self.feed(29.6, 25.0, n=2)
+        self.assertEqual(self.w.judge_step(), "judged")
+        r = self.records()[-1]
+        self.assertEqual((r["status"], r["answer"], r["headroom"]), ("done", "no", True))
+        self.assertGreater(r["waited_s"], 0)
+
+    def test_needs_fresh_samples_after_each_request(self):
+        for i in range(2):
+            self.w.submit(job(eid=f"H{i}"))
+            self.w.capture_one(self.w.q.get())
+        self.feed(29.6, 25.0)
+        self.assertEqual(self.w.judge_step(), "judged")
+        self.assertIn("samples", self.w.judge_step() and self.w.pending[0]["last_wait_reason"])
+        self.feed(29.6, 25.0)
+        self.assertEqual(self.w.judge_step(), "judged")
+        self.assertEqual(len(self.calls), 2)
+
+    def test_gives_up_after_max_wait(self):
+        self.w.submit(job())
+        self.w.capture_one(self.w.q.get())
+        self.feed(25.0, 70.0, n=int(W.MAX_WAIT / 5) + 2)
+        self.assertEqual(self.w.judge_step(), "no_headroom")
+        self.assertEqual((self.records()[-1]["status"], self.calls), ("skipped", []))
+
+    def test_replay_job_frames_are_used_without_grabbing(self):
+        self.w.grab_fn = lambda *a, **k: self.fail("must not grab")
+        self.w.submit(job(eid="R1", frames_jpeg_b64=[base64.b64encode(JPEG).decode()] * 3, frames_t=[0, 4, 8]))
+        self.w.capture_one(self.w.q.get())
+        self.assertEqual([i["t_rel"] for i in self.w.pending[0]["items"]], [-8.0, -4.0, 0.0])
+
+
 if __name__ == "__main__":
     unittest.main()

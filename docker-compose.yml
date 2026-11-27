@@ -169,6 +169,16 @@ services:
       COSMOS_SHADOW_UNTIL: "${COSMOS_SHADOW_UNTIL:-}"
       COSMOS_BRAKE_MIN_FPS: "20"
       COSMOS_BRAKE_MIN_MEM_GIB: "12"
+      # 27 Nov (owner: options A + B). A: "lean" = same validated question, stop right after the verdict, fewer frames.
+      # B: COSMOS_HEADROOM=1 = frames captured at the alarm, the Cosmos request waits until CCTV has headroom.
+      COSMOS_MODE: "${COSMOS_MODE:-full}"
+      COSMOS_LEAN_FRAMES: "${COSMOS_LEAN_FRAMES:-4}"
+      COSMOS_LEAN_WIDTH: "${COSMOS_LEAN_WIDTH:-1296}"
+      COSMOS_HEADROOM: "${COSMOS_HEADROOM:-0}"
+      COSMOS_HEADROOM_MIN_FPS: "${COSMOS_HEADROOM_MIN_FPS:-29.0}"
+      COSMOS_HEADROOM_MAX_GPU: "${COSMOS_HEADROOM_MAX_GPU:-60}"
+      COSMOS_HEADROOM_SECONDS: "${COSMOS_HEADROOM_SECONDS:-30}"
+      COSMOS_MAX_WAIT: "${COSMOS_MAX_WAIT:-900}"
       MEDIAMTX_BASE_URL: rtsp://mediamtx:8554
     volumes:
       - ./:/app:ro
