@@ -85,8 +85,18 @@ services:
       # never notifies (cosmos_shadow.py).
       # TURN OFF: set COSMOS_SHADOW_ENABLED to "0" and recreate (docker compose up -d zayed-inference), or without any
       # restart: touch runtime/cosmos_shadow/off. Free the GPU: docker compose --profile cosmos stop cosmos-vlm cosmos-worker
-      COSMOS_SHADOW_ENABLED: "1"
+      # 29 Nov: shadow hook OFF - replaced by the alarm GATE below (no extra sleeping-shadow requests on the GPU).
+      COSMOS_SHADOW_ENABLED: "0"
       COSMOS_SHADOW_URL: http://cosmos-worker:8090
+      # --- Cosmos ALARM GATE (2026-11-29, owner: "control the alert reach the dashboard and channel with cosmos decision")
+      # fall / fight / sleeping alarms are HELD until cosmos-worker (lean4) answers: confirmed -> sent as before (~15-30 s
+      # late); rejected -> never sent (no event, alarm, e-mail or Telegram), kept in runtime/cosmos_gate/decisions.jsonl.
+      # No answer (Cosmos down / timeout / brake) and "unsure" -> SENT, marked unverified (owner's choice, 29 Nov).
+      # TURN OFF without a restart: touch runtime/cosmos_gate/off  (alarms go straight through again).
+      COSMOS_GATE_ENABLED: "${COSMOS_GATE_ENABLED:-1}"
+      COSMOS_GATE_ON_ERROR: pass
+      COSMOS_GATE_ON_UNSURE: pass
+      COSMOS_GATE_TIMEOUT: "90"
     volumes:
       - ./:/app:ro
       - ./runtime:/app/runtime:rw
@@ -180,6 +190,8 @@ services:
       COSMOS_HEADROOM_MAX_GPU: "${COSMOS_HEADROOM_MAX_GPU:-60}"
       COSMOS_HEADROOM_SECONDS: "${COSMOS_HEADROOM_SECONDS:-30}"
       COSMOS_MAX_WAIT: "${COSMOS_MAX_WAIT:-900}"
+      # 29 Nov gate: one lean4 request takes 4-8 s; 45 s keeps grab (<=42 s) + request under the gate's 90 s wait.
+      COSMOS_REQUEST_TIMEOUT: "45"
       MEDIAMTX_BASE_URL: rtsp://mediamtx:8554
     volumes:
       - ./:/app:ro

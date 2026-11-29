@@ -44,6 +44,12 @@ try:
     import cosmos_shadow
 except Exception:                                       # noqa: BLE001
     cosmos_shadow = None
+# ZAYED 2026-11-29: Cosmos ALARM GATE (cosmos_gate.py) - fall / fight / sleeping alarms are held until Cosmos confirms
+# them. COSMOS_GATE_ENABLED=0 (or runtime/cosmos_gate/off) sends them straight away as before.
+try:
+    import cosmos_gate
+except Exception:                                       # noqa: BLE001
+    cosmos_gate = None
 
 
 # ============================================================
@@ -775,14 +781,40 @@ class EventPipeline:
         if self.sender is None:
             return "disabled"
 
+        # ZAYED 2026-11-29 - Cosmos GATE: a fall / fight / sleeping alarm is held for a Cosmos decision (cosmos_gate.py)
+        # and only sent if Cosmos confirms it. Everything else - and every alarm while the gate is off - is sent now.
+        gated = False
+        if cosmos_gate is not None:
+            try:
+                gated = cosmos_gate.applies(event)
+            except Exception:                                     # noqa: BLE001
+                gated = False
+
         # ZAYED 2026-11-25 - Cosmos SHADOW: every path below sends this event; hand a copy of the alarm to the Cosmos
         # worker for an independent verdict written to files only. notify() never raises and never changes the event.
-        if cosmos_shadow is not None:
+        # (Not for a gated alarm: the gate already asks Cosmos.)
+        if cosmos_shadow is not None and not gated:
             try:
                 cosmos_shadow.notify("alarm", event, frame, observed_at)
             except Exception:                                     # noqa: BLE001 - defence in depth
                 pass
 
+        deliver = self._camera_event_delivery(
+            event, event_type, metadata, frame, bbox, contributors, scope, diagnostic, camera_id, observed_at)
+
+        if gated and cosmos_gate.take(event, frame, observed_at, deliver):
+            return "held"
+
+        return deliver()
+
+    def _camera_event_delivery(self, event, event_type, metadata, frame, bbox, contributors, scope, diagnostic,
+                               camera_id, observed_at):
+        """
+        Everything handle_camera_event did to SEND the event, split so the Cosmos gate can send it later
+        (ZAYED 2026-11-29). The evidence crop is cut NOW, from the frame the caller still holds; the returned
+        callable only submits. Called immediately for every event that is not held - same calls, same order.
+        """
+        crop = None
         if (
             frame is not None
             and bbox is not None
@@ -792,11 +824,15 @@ class EventPipeline:
             # The still says WHICH: the tracks the crowd count was made of
             # when the caller passed them, otherwise the subject's own box.
             # camera_tamper draws nothing - see evidence_overlay.
-            cropped = evidence.crop_bbox(
+            crop = evidence.crop_bbox(
                 frame, bbox, overlay=(event_type, metadata, contributors))
 
-            if cropped is not None:
-                jpeg, crop_width, crop_height = cropped
+            if crop is None:
+                self.evidence.note_skipped()
+
+        def deliver():
+            if crop is not None:
+                jpeg, crop_width, crop_height = crop
 
                 self.evidence.submit(
                     jpeg, crop_width, crop_height, event, True,
@@ -804,32 +840,32 @@ class EventPipeline:
                 )
                 return "sent"
 
-            self.evidence.note_skipped()
+            # The judged frame, when a detector handed one over. Separate from the crop branch
+            # above: there is no bbox to cut and no subject to draw, and the image goes in under
+            # its own evidence type.
+            if diagnostic is not None and self.evidence is not None:
+                try:
+                    jpeg, sample_width, sample_height = diagnostic
+                    if jpeg:
+                        # Return unconditionally, exactly as the crop branch does: once submit()
+                        # accepts the item the uploader owns the event and sends it either way -
+                        # on a saturated queue it sends immediately and returns False. Treating
+                        # False as "not sent" here would deliver the event TWICE.
+                        self.evidence.submit(
+                            jpeg, sample_width, sample_height, event, True, camera_id,
+                            f"health{scope}" if scope else "health", observed_at,
+                            kind=HEALTH_SAMPLE_KIND,
+                        )
+                        return "sent"
+                except Exception as exc:                          # noqa: BLE001
+                    # A diagnostic is a convenience; the event is not.
+                    print(f"[EVENT] {camera_id} health sample not stored: {type(exc).__name__}: {exc}")
 
-        # The judged frame, when a detector handed one over. Separate from the crop branch
-        # above: there is no bbox to cut and no subject to draw, and the image goes in under
-        # its own evidence type.
-        if diagnostic is not None and self.evidence is not None:
-            try:
-                jpeg, sample_width, sample_height = diagnostic
-                if jpeg:
-                    # Return unconditionally, exactly as the crop branch does: once submit()
-                    # accepts the item the uploader owns the event and sends it either way -
-                    # on a saturated queue it sends immediately and returns False. Treating
-                    # False as "not sent" here would deliver the event TWICE.
-                    self.evidence.submit(
-                        jpeg, sample_width, sample_height, event, True, camera_id,
-                        f"health{scope}" if scope else "health", observed_at,
-                        kind=HEALTH_SAMPLE_KIND,
-                    )
-                    return "sent"
-            except Exception as exc:                              # noqa: BLE001
-                # A diagnostic is a convenience; the event is not.
-                print(f"[EVENT] {camera_id} health sample not stored: {type(exc).__name__}: {exc}")
+            self.sender.submit(event, notable=True)
 
-        self.sender.submit(event, notable=True)
+            return "sent"
 
-        return "sent"
+        return deliver
 
     def handle_abandoned_event(
         self,

@@ -14,7 +14,7 @@ ONE Cosmos request at a time (one executor thread; the server also runs --max-nu
 Stops making requests (keeps sampling) when:  runtime/cosmos_shadow/off exists | COSMOS_SHADOW_UNTIL has passed |
 the BRAKE trips (CCTV below COSMOS_BRAKE_MIN_FPS, prediction failures rising, or MemAvailable below the floor).
 
-HTTP (dell_network only, no host port):  POST /alarm   GET /health
+HTTP (dell_network only, no host port):  POST /alarm   POST /verify   GET /health
 27 Nov additions (owner: "go ahead with A and B"):
   A  COSMOS_MODE=lean - the SAME validated prompt and schema, but generation stops right after the verdict (it is the first
      JSON field, so the answer is the one the full request would give on the same frames; ~10 output tokens instead of
@@ -24,6 +24,10 @@ HTTP (dell_network only, no host port):  POST /alarm   GET /health
      every sample in the last COSMOS_HEADROOM_SECONDS (and since the previous request ended) has CCTV FPS >=
      COSMOS_HEADROOM_MIN_FPS and GPU utilisation <= COSMOS_HEADROOM_MAX_GPU. Not judged within COSMOS_MAX_WAIT s ->
      skipped "no_headroom" (CCTV first).
+29 Nov addition (owner: "control the alert reach the dashboard and channel with cosmos decision"):
+  POST /verify - SYNCHRONOUS verdict for the alarm gate in zayed-inference (cosmos_gate.py): same checks, capture and
+     request as /alarm, but the HTTP reply carries the answer. The gate decides what happens to the alarm; this worker
+     still has no database, dashboard or notification access.
 Prompts: copied from the validated evaluation scripts (ops/false_fall_2026-11-25/cosmos/vlm_check.py posture-shadow-v1
 / fight-shadow-v1; ops/false_sleep_2026-11-24/cosmos_demo/vlm_check.py sleep-detect-fullframe-v1).
 """
@@ -461,13 +465,15 @@ class Worker:
         answer, obj = parse(family, res)
         ok = answer != "verification_failed"
         self.counts["done" if ok else "failed"] += 1
-        self.record(base | {"status": "done" if ok else "failed", "prompt_version": PROMPT_VERSION[family], "model": MODEL,
+        rec = base | {"status": "done" if ok else "failed", "prompt_version": PROMPT_VERSION[family], "model": MODEL,
                             "mode": self.mode, "headroom": self.headroom, "waited_s": waited_s,
                             "n_frames": len(items), "frame_t_rel": [f["t_rel"] for f in items], "grab_s": prep["grab_s"],
                             "request_start": t0, "request_end": t1, "latency_s": res.get("wall_s"), "ttft_s": res.get("ttft_s"),
                             "usage": res.get("usage"), "finish_reason": res.get("finish_reason"), "call_status": res.get("status"),
                             "error": res.get("error"), "answer": answer, "parsed": obj, "raw": res.get("text"),
-                            "cctv_before": _cctv(m0), "frames_dir": os.path.relpath(fdir, self.out)})
+                            "cctv_before": _cctv(m0), "frames_dir": os.path.relpath(fdir, self.out)}
+        self.record(rec)
+        return rec
 
     def _brake(self):
         metrics, mem = self.metrics_fn(), self.mem_fn()
@@ -489,6 +495,30 @@ class Worker:
         prep = self.capture(job)
         if prep:
             self.judge(prep)
+
+    def verify(self, job):
+        """Synchronous verdict for the alarm gate (POST /verify). Same checks, capture and single-request lock as the
+        /alarm path, never the headroom wait (a held alarm cannot wait minutes). Returns (http status, reply)."""
+        eid = job.get("event_id")
+        if not eid or job.get("family") not in SCHEMA:
+            return 400, {"status": "bad_request", "answer": None, "detail": "event_id and a known family are required"}
+        job.setdefault("kind", "gate")
+        job["received_at"] = self.clock()
+        self.counts["received"] += 1
+        self.counts["gate"] = self.counts.get("gate", 0) + 1
+        base = self._base(job)
+        why = self._gate_reason(job) or self._brake()
+        if why:
+            self.counts["skipped"] += 1
+            self.record(base | {"status": "skipped", "reason": why})
+            return 200, {"status": "skipped", "answer": None, "reason": why}
+        prep = self.capture(job)
+        if prep is None:
+            return 200, {"status": "failed", "answer": None, "reason": "no frames"}
+        rec = self.judge(prep)
+        return 200, {"status": rec["status"], "answer": rec["answer"], "latency_s": rec.get("latency_s"),
+                     "grab_s": rec.get("grab_s"), "n_frames": rec.get("n_frames"), "frames_dir": rec.get("frames_dir"),
+                     "cctv_before": rec.get("cctv_before"), "error": rec.get("error")}
 
     # ---- B: capture now, judge when CCTV has headroom
     def capture_one(self, job):
@@ -637,12 +667,18 @@ def serve(worker, port=PORT):
             self._send(200, worker.health()) if self.path.startswith("/health") else self._send(404, {"detail": "not found"})
 
         def do_POST(self):
-            if not self.path.startswith("/alarm"):
+            if not (self.path.startswith("/alarm") or self.path.startswith("/verify")):
                 return self._send(404, {"detail": "not found"})
             try:
                 job = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             except ValueError:
                 return self._send(400, {"detail": "bad json"})
+            if self.path.startswith("/verify"):
+                try:
+                    return self._send(*worker.verify(job))
+                except Exception as exc:                       # noqa: BLE001 - the gate gets an answer, never a hang
+                    worker.counts["failed"] += 1
+                    return self._send(200, {"status": "failed", "answer": None, "reason": f"{type(exc).__name__}: {exc}"[:300]})
             self._send(*worker.submit(job))
 
         def log_message(self, *a):
@@ -658,7 +694,8 @@ def main():
           + (f" ({LEAN_FRAMES} frames, width {LEAN_WIDTH}, stop after verdict)" if MODE == "lean" else
              f" ({GRAB_FRAMES} live frames {GRAB_INTERVAL} s apart)")
           + (f"; headroom: fps>={HEADROOM_MIN_FPS} gpu<={HEADROOM_MAX_GPU}% for {HEADROOM_SECONDS:.0f} s, max wait "
-             f"{MAX_WAIT:.0f} s" if HEADROOM else "; no headroom wait") + "; shadow only", flush=True)
+             f"{MAX_WAIT:.0f} s" if HEADROOM else "; no headroom wait")
+          + "; /alarm = shadow verdicts, /verify = synchronous verdict for the zayed-inference alarm gate", flush=True)
     threading.Thread(target=w.sampler, name="sampler", daemon=True).start()
     threading.Thread(target=w.run_headroom if HEADROOM else w.run, name="executor", daemon=True).start()
     serve(w).serve_forever()

@@ -252,5 +252,55 @@ class Headroom(unittest.TestCase):
         self.assertEqual([i["t_rel"] for i in self.w.pending[0]["items"]], [-8.0, -4.0, 0.0])
 
 
+class Verify(unittest.TestCase):
+    """POST /verify (29 Nov): the synchronous verdict the zayed-inference alarm gate waits for."""
+    def make(self, answer="yes", family="fall", metrics_fn=None):
+        self.dir = tempfile.mkdtemp()
+        self.calls = []
+        def call_fn(body):
+            self.calls.append(body)
+            return reply(family, answer)
+        w = W.Worker(out=self.dir, call_fn=call_fn, grab_fn=fake_grab, metrics_fn=metrics_fn or (lambda: metrics()),
+                     mem_fn=lambda: MEM)
+        w.mode = "lean"
+        return w
+
+    def test_reply_carries_the_answer_and_the_verdict_is_recorded(self):
+        w = self.make("no")
+        code, r = w.verify(job("GATE-camera_02-1", kind="gate"))
+        self.assertEqual((code, r["status"], r["answer"], r["n_frames"]), (200, "done", "no", 4))
+        with open(os.path.join(self.dir, "verdicts.jsonl")) as fh:
+            rec = json.loads(fh.readlines()[-1])
+        self.assertEqual((rec["kind"], rec["answer"], rec["mode"]), ("gate", "no", "lean"))
+        self.assertEqual(self.calls[0]["stop"], [","])
+
+    def test_brake_and_off_file_answer_skipped_without_a_request(self):
+        w = self.make(metrics_fn=lambda: metrics(inferred_fps_total=12.0))
+        code, r = w.verify(job("GATE-2"))
+        self.assertEqual((r["status"], r["answer"]), ("skipped", None))
+        w = self.make()
+        open(os.path.join(self.dir, "off"), "w").close()
+        self.assertEqual(w.verify(job("GATE-3"))[1]["status"], "skipped")
+        self.assertEqual(self.calls, [])
+
+    def test_bad_request(self):
+        w = self.make()
+        self.assertEqual(w.verify({"family": "fall"})[0], 400)
+        self.assertEqual(w.verify({"event_id": "x", "family": "dance"})[0], 400)
+
+    def test_http_verify_waits_for_the_answer(self):
+        w = self.make("assault", family="fight")
+        srv = W.serve(w, port=0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/verify",
+                                         data=json.dumps(job("GATE-4", family="fight")).encode(),
+                                         headers={"Content-Type": "application/json"})
+            r = json.loads(urllib.request.urlopen(req, timeout=10).read())
+            self.assertEqual((r["status"], r["answer"]), ("done", "assault"))
+        finally:
+            srv.shutdown()
+
+
 if __name__ == "__main__":
     unittest.main()
