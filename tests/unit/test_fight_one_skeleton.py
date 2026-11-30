@@ -6,6 +6,10 @@
    skeleton, so her own hand movement counted as each "hitting" the other (13:35 camera_03).
 (Part 2 of 1f40a89, torso-relative limb speed, is deliberately NOT ported: it cut genuine strike evidence 15-20 %.)
 """
+# The change under test is OFF by default in production (ZAYED 2026-11-30); these tests exercise it switched ON.
+import os as _os
+_os.environ.setdefault("POSE_ADAPTER_ONE_TO_ONE", "1")
+
 import os
 import sys
 import unittest

@@ -12,6 +12,11 @@ KNOWN DEFECT, recorded on purpose: class A (2 strikes each within 1.2 s, the unc
 Those two checks are expectedFailure. When class A is corrected they start passing, unittest reports an
 "unexpected success" and the run fails - remove the decorator then, so the set guards the fix.
 """
+# The change under test is OFF by default in production (ZAYED 2026-11-30); these tests exercise it switched ON.
+import os as _os
+_os.environ.setdefault("POSE_ADAPTER_ONE_TO_ONE", "1")
+_os.environ.setdefault("FIGHT_ASSAULT_MIN_STRIKES", "8")
+
 import json
 import os
 import sys

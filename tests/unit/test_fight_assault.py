@@ -6,6 +6,11 @@ The strike sequences are REAL: every close pair the production engines evaluated
 logic's detect_fights() answering exactly what it answered on the GPU, so the class-A and class-B decisions,
 windows, bursts and cooldowns are the production code's.
 """
+# The change under test is OFF by default in production (ZAYED 2026-11-30); these tests exercise it switched ON.
+import os as _os
+_os.environ.setdefault("POSE_ADAPTER_ONE_TO_ONE", "1")
+_os.environ.setdefault("FIGHT_ASSAULT_MIN_STRIKES", "8")
+
 import json
 import os
 import sys

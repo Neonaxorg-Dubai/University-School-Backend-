@@ -43,7 +43,9 @@ POSE_MATCH_IOU = float(os.getenv("POSE_ADAPTER_MATCH_IOU", "0.3"))
 #: SAME skeleton, and one person's hand going into her bag counted as each "hitting" the other: the
 #: 19 Nov 13:35 camera_03 false fight (ops/false_alerts_2026-11-19). Fight is the only consumer of this
 #: runtime (fall_pose_adapter has its own one-to-one association).
-POSE_ONE_TO_ONE = os.getenv("POSE_ADAPTER_ONE_TO_ONE", "1").strip().lower() not in ("0", "false", "no", "off")
+# ZAYED 2026-11-30: OFF by default - merged into main but not approved for production (closure brief: NOT READY).
+# Switch on with POSE_ADAPTER_ONE_TO_ONE=1 (+ inference recreate) once the owner approves.
+POSE_ONE_TO_ONE = os.getenv("POSE_ADAPTER_ONE_TO_ONE", "0").strip().lower() not in ("0", "false", "no", "off")
 
 # Result distribution. One frame -> one inference -> N consumers.
 # Keyed on (camera_id, frame_id): cctv.py gives every CameraStream its own

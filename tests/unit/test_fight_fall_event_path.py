@@ -7,6 +7,12 @@ These tests drive the REAL detectors (FightAdapter on the real 21 Nov strike seq
 measured 18:11 / edge-lean fixtures) and the REAL EventPipeline + zayed_enrich, with a capturing sender in place of
 the outbox. SAVE_PAYLOADS=<dir> writes the produced payloads for the dashboard half.
 """
+# The change under test is OFF by default in production (ZAYED 2026-11-30); these tests exercise it switched ON.
+import os as _os
+_os.environ.setdefault("POSE_ADAPTER_ONE_TO_ONE", "1")
+_os.environ.setdefault("FIGHT_ASSAULT_MIN_STRIKES", "8")
+_os.environ.setdefault("FALL_POSE_EDGE_HIP_RISE", "0.20")
+
 import contextlib
 import io
 import json

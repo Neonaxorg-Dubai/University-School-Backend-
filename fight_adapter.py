@@ -130,7 +130,9 @@ FIGHT_STREAM_FPS = _float_env("FIGHT_STREAM_FPS", 30.0)
 #:   every false clip      at most 6 strike frames and 3 bursts within 10 s (doorway 10:48, door crowd, neighbours)
 #: Same strike definition, same proximity, same one-skeleton-per-person ownership, same per-pair cooldown as class A.
 #: 0 strikes = off (the live behaviour).
-FIGHT_ASSAULT_MIN_STRIKES = _int_env("FIGHT_ASSAULT_MIN_STRIKES", 8)
+# ZAYED 2026-11-30: OFF by default - merged into main but not approved for production (closure brief: NOT READY).
+# Switch on with FIGHT_ASSAULT_MIN_STRIKES=8 (the validated value; 0 = class B off).
+FIGHT_ASSAULT_MIN_STRIKES = _int_env("FIGHT_ASSAULT_MIN_STRIKES", 0)
 FIGHT_ASSAULT_WINDOW_SECONDS = _float_env("FIGHT_ASSAULT_WINDOW_SECONDS", 10.0)
 FIGHT_ASSAULT_MIN_BURSTS = _int_env("FIGHT_ASSAULT_MIN_BURSTS", 3)
 FIGHT_ASSAULT_BURST_GAP = _float_env("FIGHT_ASSAULT_BURST_GAP", 0.6)

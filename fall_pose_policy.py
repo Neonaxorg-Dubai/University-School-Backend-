@@ -229,7 +229,9 @@ SHOULDER_DROP_MIN_RATIO = _float_env("FALL_POSE_SHOULDER_DROP_RATIO", 2.0)
 #: this is not a threshold fitted to the size of one genuine fall (the shoulder-drop proposal
 #: 22c2556 was, and missed that fall at 1.27 < 1.5). A fall in the middle of the view is
 #: untouched. A fall at the edge with the hips coming down is untouched. 0 disables the rule.
-EDGE_HIP_RISE = _float_env("FALL_POSE_EDGE_HIP_RISE", 0.20)
+# ZAYED 2026-11-30: OFF by default - merged into main but not approved for production (closure brief: NOT READY).
+# Switch on with FALL_POSE_EDGE_HIP_RISE=0.20 (the validated value; 0 = rule off).
+EDGE_HIP_RISE = _float_env("FALL_POSE_EDGE_HIP_RISE", 0.0)
 EDGE_MARGIN_PX = _float_env("FALL_POSE_EDGE_MARGIN_PX", 2.0)
 POLICY_REVISION = "zayed-edge-hip-rise-2026-11-21"
 MIN_CONFIDENT_KPTS = _int_env("FALL_POSE_MIN_KPTS", 8)

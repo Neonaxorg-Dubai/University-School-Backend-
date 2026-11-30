@@ -14,6 +14,10 @@ reproduce those measurements; time runs at the live 10 samples/s. With FALL_BASE
 (run_fall_tests.sh) every false-alarm fixture must still make the production policy fire, so a
 fixture that stops reproducing the defect fails instead of passing quietly.
 """
+# The change under test is OFF by default in production (ZAYED 2026-11-30); these tests exercise it switched ON.
+import os as _os
+_os.environ.setdefault("FALL_POSE_EDGE_HIP_RISE", "0.20")
+
 import math
 import unittest
 
