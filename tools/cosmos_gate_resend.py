@@ -23,6 +23,7 @@ Run it INSIDE zayed-inference (host wrapper: tools/cosmos_gate_resend.sh):
     tools/cosmos_gate_resend.sh show GATE-camera_02-...   # everything recorded for one, and where its pictures are
     tools/cosmos_gate_resend.sh send GATE-camera_02-... --note "real fight, checked by <name>"
     tools/cosmos_gate_resend.sh send GATE-... --dry-run   # build it and write the still, send nothing
+    tools/cosmos_gate_resend.sh review                    # one picture per blocked alarm (today) to check by eye
 """
 import argparse
 import copy
@@ -283,6 +284,97 @@ def resend(gate_id, note="", force=False, dry_run=False, gate_dir=GATE_DIR, shad
     return row
 
 
+# ------------------------------------------------------------------------------------------------ review sheet
+def frame_times(gate_id, shadow_dir=SHADOW_DIR):
+    """Seconds of each frame relative to the LAST one, from the worker's verdict record (None if not found)."""
+    path = os.path.join(shadow_dir, "verdicts.jsonl")
+    found = None
+    if os.path.exists(path):
+        with open(path) as fh:
+            for line in fh:
+                if gate_id in line:
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    if r.get("event_id") == gate_id and r.get("frame_t_rel"):
+                        found = r["frame_t_rel"]
+    return found
+
+
+def review_sheet(rec, out_dir, shadow_dir=SHADOW_DIR):
+    """One JPEG per blocked alarm for a person to judge: the 4 frames Cosmos saw with the alarm box drawn on each
+    (top), and the boxed area of each frame enlarged (bottom). Returns the path, or None when no frames were kept."""
+    import cv2
+    import numpy as np
+    fdir = frames_dir(rec, shadow_dir)
+    if not fdir or not os.path.isdir(fdir):
+        return None
+    names = sorted(f for f in os.listdir(fdir) if f.endswith(".jpg"))
+    frames = [cv2.imdecode(np.fromfile(os.path.join(fdir, n), dtype=np.uint8), cv2.IMREAD_COLOR) for n in names]
+    frames = [f for f in frames if f is not None][:4]
+    if not frames:
+        return None
+    event = rec.get("event") or {}
+    scale = frames[0].shape[1] / float(event.get("frame_width") or frames[0].shape[1])
+    box = [int(round(v * scale)) for v in (event.get("bbox") or [])]
+    times = frame_times(rec["gate_id"], shadow_dir) or []
+    if len(times) == len(frames):
+        times = [t - times[0] for t in times]
+    else:
+        times = [None] * len(frames)
+    W = 960
+    tiles, zooms = [], []
+    for i, f in enumerate(frames):
+        h, w = f.shape[:2]
+        z = None
+        if len(box) == 4:
+            x1, y1, x2, y2 = box
+            pw, ph = int((x2 - x1) * 0.35), int((y2 - y1) * 0.35)
+            cx1, cy1, cx2, cy2 = max(0, x1 - pw), max(0, y1 - ph), min(w, x2 + pw), min(h, y2 + ph)
+            if cx2 > cx1 and cy2 > cy1:
+                z = f[cy1:cy2, cx1:cx2].copy()
+                cv2.rectangle(z, (x1 - cx1, y1 - cy1), (x2 - cx1, y2 - cy1), (0, 0, 255), 2)
+            f = f.copy()
+            cv2.rectangle(f, (x1, y1), (x2, y2), (0, 0, 255), 3)
+        t = f.copy() if f.shape[1] == W else cv2.resize(f, (W, int(round(h * W / w))))
+        label = ("ALARM frame" if i == 0 else f"frame {i + 1}") + (
+            f"  +{times[i]:.0f} s" if times[i] is not None and i else "")
+        cv2.rectangle(t, (0, 0), (W, 34), (0, 0, 0), -1)
+        cv2.putText(t, label, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+        tiles.append(t)
+        zooms.append(z)
+    while len(tiles) < 4:
+        tiles.append(np.zeros_like(tiles[0]))
+        zooms.append(None)
+    th = tiles[0].shape[0]
+    grid = np.vstack([np.hstack(tiles[:2]), np.hstack([cv2.resize(x, (W, th)) for x in tiles[2:4]])])
+    ZW, ZH = grid.shape[1] // 4, 540
+    strip = []
+    for i, z in enumerate(zooms):
+        cell = np.zeros((ZH, ZW, 3), np.uint8)
+        if z is not None and z.size:
+            k = min(ZW / z.shape[1], (ZH - 34) / z.shape[0])
+            zz = cv2.resize(z, (max(1, int(z.shape[1] * k)), max(1, int(z.shape[0] * k))), interpolation=cv2.INTER_CUBIC)
+            y0, x0 = 34 + (ZH - 34 - zz.shape[0]) // 2, (ZW - zz.shape[1]) // 2
+            cell[y0:y0 + zz.shape[0], x0:x0 + zz.shape[1]] = zz
+        cv2.putText(cell, ("ALARM" if i == 0 else f"frame {i + 1}") + " - close-up", (10, 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+        strip.append(cell)
+    t = when(rec)
+    head = np.zeros((60, grid.shape[1], 3), np.uint8)
+    title = (f"{LABELS.get(rec.get('event_type'), rec.get('event_type'))} alarm  {rec.get('camera_id')}  "
+             f"{t:%a %d %b %H:%M:%S} Dubai   Cosmos: {rec.get('answer')} -> {str(rec.get('decision')).upper()}   "
+             f"{rec['gate_id']}" if t else rec["gate_id"])
+    cv2.putText(head, title, (12, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+    sheet = np.vstack([head, grid, np.hstack(strip)])
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, f"{t:%Y%m%d_%H%M%S}_{rec.get('camera_id')}_{rec['gate_id']}.jpg" if t
+                        else f"{rec['gate_id']}.jpg")
+    cv2.imwrite(path, sheet, [cv2.IMWRITE_JPEG_QUALITY, 88])
+    return path
+
+
 # ------------------------------------------------------------------------------------------------ CLI
 def line(rec, resent):
     t = when(rec)
@@ -302,6 +394,9 @@ def main(argv=None):
     p.add_argument("--days", type=float, default=7.0)
     p = sub.add_parser("show", help="everything recorded for one blocked alarm")
     p.add_argument("gate_id")
+    p = sub.add_parser("review", help="make one picture per blocked alarm to check by eye (runtime/cosmos_gate/review/)")
+    p.add_argument("gate_id", nargs="*", help="default: every blocked alarm of the last --days")
+    p.add_argument("--days", type=float, default=1.0)
     p = sub.add_parser("send", help="send a blocked alarm to the dashboard, e-mail and Telegram")
     p.add_argument("gate_id", nargs="+")
     p.add_argument("--note", default="", help="why it is re-sent / who checked it (stored on the alarm)")
@@ -321,6 +416,27 @@ def main(argv=None):
         for r in sorted(rows, key=observed, reverse=True):
             print(line(r, resent))
         print(f"\n{len(rows)} blocked. Pictures: {host_path(SHADOW_DIR)}/frames/<gate id>/  (f01.jpg = alarm frame)")
+        return 0
+
+    if a.cmd == "review":
+        out_dir = os.path.join(a.dir, "review")
+        if a.gate_id:
+            recs = []
+            for g in a.gate_id:
+                try:
+                    recs.append(find_blocked(g, a.dir))
+                except ResendError as exc:
+                    print(exc)
+        else:
+            since = time.time() - a.days * 86400
+            recs = [r for r in load_decisions(a.dir) if r.get("decision") == "block" and observed(r) >= since]
+        made = 0
+        for r in sorted(recs, key=observed):
+            path = review_sheet(r, out_dir)
+            print(f"{line(r, {})}\n    -> {host_path(path) if path else 'no pictures kept'}")
+            made += bool(path)
+        print(f"\n{made} review picture(s) in {host_path(out_dir)}/ - open them in VS Code (or any image viewer). "
+              f"Red box = the person the detector flagged. If one is a real alarm: send <gate id> --note \"...\"")
         return 0
 
     if a.cmd == "show":

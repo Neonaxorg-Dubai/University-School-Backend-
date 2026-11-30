@@ -168,6 +168,21 @@ class Resend(Base):
         self.assertTrue(250 < w < 400 and 350 < h < 500)                   # 300x400 box at 0.5, plus padding
 
 
+class Review(Base):
+    def test_review_sheet_has_the_frames_and_close_ups(self):
+        for i in (2, 3, 4):
+            cv2.imwrite(os.path.join(self.shadow, "frames", GATE, f"f0{i}.jpg"), np.full((972, 1296, 3), 60, np.uint8))
+        path = R.review_sheet(R.find_blocked(GATE, self.gate), os.path.join(self.gate, "review"), self.shadow)
+        img = cv2.imread(path)
+        self.assertEqual(img.shape[1], 1920)
+        self.assertGreater(img.shape[0], 1440)                             # 2x2 frames + title + close-up strip
+        self.assertIn(GATE, os.path.basename(path))
+
+    def test_no_frames_gives_no_sheet(self):
+        self.write([self.record(frames=False)])
+        self.assertIsNone(R.review_sheet(R.find_blocked(GATE, self.gate), self.gate, self.shadow))
+
+
 class Cli(Base):
     def test_list_hides_resent_unless_all(self):
         self.write([self.record(), self.record(gate_id="GATE-camera_01-1795990000000")])
