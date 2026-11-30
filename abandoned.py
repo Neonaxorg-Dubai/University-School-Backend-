@@ -96,6 +96,13 @@ fix: real bags and phones were detected at 0.25-0.39 too. Three rules, each from
     still alerts, the fitting does not.
 The first two apply with REQUIRE_EMPTY_VIEW (they are about the empty room); the fixture rule always.
 
+ZAYED 2026-11-30 - a fixture the detector IS sure of ("always": true). camera_01's teacher-desk control
+panel (screen + keypad, ~185x200 px at the bottom right) is called "laptop" at 0.53-0.91 - as sure as a
+real laptop - and raised 21 alerts between 20 and 30 Nov, one each time the room emptied. The 0.50
+floor cannot hold it, so such an entry is held at any confidence. In exchange it needs the episode's box
+to MATCH it (IoU >= FIXTURE_ALWAYS_IOU 0.5, not 0.3): the panel's own boxes give 0.59-0.97, while a
+laptop left beside or partly over the panel - a bigger box - still alerts.
+
 ZAYED: NOBODY IN THE CLASSROOM, AND THE OPERATOR SETS HOW LONG  (2026-11-15)
 -----------------------------------------------------------------------------
 "Empty" is the whole CLASSROOM, not one camera's view (owner decision): every camera placed in the
@@ -147,6 +154,7 @@ docs/ZAYED_UNATTENDED_OBJECT.md):
                                    part of the room, not left behind (default 120, ZAYED 2026-11-14)
   ABANDON_FIXTURES_FILE            fixed fittings per camera (default unattended_fixtures.json here)
   ABANDON_FIXTURE_MIN_CONFIDENCE   peak confidence an object on a listed fixture needs (default 0.50)
+                                   - a fixture marked "always": true holds at ANY confidence (2026-11-30)
   ABANDON_OBJECT_CONFIDENCE       detector confidence a candidate bag needs (default 0.25)
 """
 import itertools
@@ -296,6 +304,8 @@ STATE_MAX_AGE_SECONDS = RESOLVED_RETENTION_SECONDS
 
 #: An episode whose resting box overlaps a listed fixture this much is on that fixture.
 FIXTURE_IOU = 0.3
+#: ... and this much for an "always" fixture, which holds at any confidence (ZAYED 2026-11-30).
+FIXTURE_ALWAYS_IOU = 0.5
 
 #: Why an episode that has done its dwell is still not alerted (ZAYED 2026-11-14).
 HELD_FIXTURE, HELD_ARRIVED_EMPTY, HELD_RARELY_SEEN = "fixture", "appeared_in_empty_room", "rarely_seen_while_empty"
@@ -348,7 +358,8 @@ def _iou(a, b):
 def load_fixtures(path=None, log=print):
     """{camera_id: [[x1, y1, x2, y2], ...]} - the fixed fittings of each camera's view, from a JSON
     file {"cameras": {"camera_02": [{"bbox": [x1, y1, x2, y2], ...}, ...]}} in frame pixels. No file
-    means no fixtures. A malformed file or entry is refused with a log line, never guessed at."""
+    means no fixtures. A malformed file or entry is refused with a log line, never guessed at.
+    An entry with "always": true comes back as [x1, y1, x2, y2, True]: held at any confidence."""
     path = path or FIXTURES_FILE
     if not os.path.exists(path):
         return {}
@@ -368,7 +379,8 @@ def load_fixtures(path=None, log=print):
             except (TypeError, ValueError):
                 x1 = y1 = x2 = y2 = 0.0
             if x2 > x1 and y2 > y1:
-                fixtures.setdefault(str(camera_id), []).append([x1, y1, x2, y2])
+                always = isinstance(entry, dict) and entry.get("always") is True
+                fixtures.setdefault(str(camera_id), []).append([x1, y1, x2, y2] + ([True] if always else []))
             else:
                 log(f"[UNATTENDED] ignoring fixture {entry!r} of {camera_id}: not a box [x1, y1, x2, y2]")
     return fixtures
@@ -377,10 +389,15 @@ def load_fixtures(path=None, log=print):
 FIXTURES = load_fixtures()
 
 
+def fixture_always(box):
+    """Whether a listed fixture holds at any confidence ("always": true in the file)."""
+    return len(box) > 4 and box[4] is True
+
+
 def fixture_at(camera_id, bbox):
-    """The listed fixture this box lies on, or None."""
+    """The listed fixture this box lies on, or None. An "always" fixture needs the tighter match."""
     for box in FIXTURES.get(camera_id, ()):
-        if _iou(bbox, box) >= FIXTURE_IOU:
+        if _iou(bbox, box[:4]) >= (FIXTURE_ALWAYS_IOU if fixture_always(box) else FIXTURE_IOU):
             return box
     return None
 
@@ -722,7 +739,8 @@ class AbandonedObjectDetector:
 
     def _held(self, ep, now):
         """Why this episode, its dwell done, is not something left behind - or None. ZAYED 2026-11-14."""
-        if ep["peak_confidence"] < FIXTURE_MIN_CONFIDENCE and fixture_at(ep["camera_id"], ep["anchor_bbox"]):
+        fixture = fixture_at(ep["camera_id"], ep["anchor_bbox"])
+        if fixture and (fixture_always(fixture) or ep["peak_confidence"] < FIXTURE_MIN_CONFIDENCE):
             return HELD_FIXTURE                  # a fixed fitting of the room, never confidently anything else
         if not REQUIRE_EMPTY_VIEW:
             return None

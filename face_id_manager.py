@@ -77,6 +77,7 @@ import numpy as np
 import evidence
 import face_evidence
 import known_person
+import small_face_assist
 
 
 def _bool_env(name, default):
@@ -879,6 +880,17 @@ class FaceIDManager:
             self._skip_reasons[reason.split("(")[0]] = (
                 self._skip_reasons.get(reason.split("(")[0], 0) + 1
             )
+            # ---- small-face assist (optional, off by default) ----------------
+            # Runs HERE and returns immediately afterwards, which is what makes
+            # "a small face never mints or updates a FaceIdentity" structural
+            # rather than a promise: every line below this return - the gallery
+            # search, the allocation, the upsert, _emit() - is unreachable for a
+            # face that failed the size gate. The gate itself is unchanged; this
+            # only gives a face it rejected a second, clearly-marked question to
+            # the KNOWN-PERSON gallery alone.
+            assist = self._small_face_assist(observation, face, metrics, reason)
+            if assist is not None:
+                return assist
             return {"decision": "SKIPPED_QUALITY", "face_id": None,
                     "reason": reason, "quality": metrics}
 
@@ -1063,6 +1075,11 @@ class FaceIDManager:
 
             if recognition.status == known_person.RECOGNISED:
                 self._counters["recognition_recognised"] += 1
+                # Normal >=50x50 recognition outranks the low-confidence assist:
+                # drop any half-formed small-face candidate for this track so it
+                # cannot confirm a second, weaker answer moments later.
+                small_face_assist.ASSIST.note_normal_recognition(
+                    observation.camera_id, observation.local_track_id)
 
             self._report_known_person(observation, recognition, face)
 
@@ -1144,7 +1161,85 @@ class FaceIDManager:
         })
         return True
 
-    def _report_known_person(self, observation, recognition, face=None):
+    def _small_face_assist(self, observation, face, metrics, reason):
+        """
+        Second-chance KNOWN-PERSON verification for a face the size gate rejected.
+
+        Returns a decision dict when the assist handled this observation, or None to let the caller fall
+        through to its normal SKIPPED_QUALITY return. Never raises: like every other optional side path
+        here, a failure must cost only the assist.
+
+        The rails, restated where they are enforced:
+          * eligibility is size-only - a face rejected for low det score or blur is NOT admitted, so the
+            det >= 0.65 floor still applies;
+          * the gallery is queried at SMALL_FACE_THRESHOLD with the NORMAL 0.05 margin;
+          * nothing is written anywhere until SMALL_FACE_CONFIRMATION_COUNT agreeing observations land on
+            the same track inside SMALL_FACE_CONFIRMATION_WINDOW seconds;
+          * no recognition heartbeat is sent from here - a heartbeat means "recognition ran on a face good
+            enough to claim an identity", and the absence sweep depends on that meaning.
+        """
+        if not small_face_assist.ENABLED or self._recogniser is None:
+            return None
+        if not small_face_assist.is_size_only_rejection(reason):
+            return None
+
+        try:
+            camera_id = observation.camera_id
+            track_id = observation.local_track_id
+            small_face_assist.ASSIST.note_small_face(camera_id, track_id, observation.timestamp)
+
+            embedding = np.asarray(face.embedding, dtype=np.float32)
+            embedding = embedding / (np.linalg.norm(embedding) + 1e-8)
+
+            self._counters["small_face_searches"] = self._counters.get("small_face_searches", 0) + 1
+            recognition = self._recogniser.search(
+                embedding, threshold=small_face_assist.THRESHOLD)
+            if recognition is None:
+                return None
+
+            confirmed = None
+            if recognition.status == known_person.RECOGNISED:
+                confirmed = small_face_assist.ASSIST.observe(
+                    camera_id, track_id, recognition.person_uid, recognition.name,
+                    recognition.similarity, recognition.margin, ts=observation.timestamp,
+                    min_margin=known_person.MIN_MARGIN)
+
+            if confirmed is None:
+                return {"decision": "SMALL_FACE_CANDIDATE", "face_id": None,
+                        "reason": reason, "quality": metrics,
+                        "recognition_mode": small_face_assist.MODE,
+                        "recognition_confidence": small_face_assist.CONFIDENCE,
+                        "known_person_uid": recognition.person_uid,
+                        "recognition_status": recognition.status,
+                        "recognition_similarity": recognition.similarity}
+
+            self._counters["small_face_confirmed"] = self._counters.get("small_face_confirmed", 0) + 1
+            print(f"[SMALL-FACE] CONFIRMED {confirmed['name']} ({confirmed['person_uid'][:8]}) "
+                  f"camera={camera_id} track={track_id} support={confirmed['support_count']} "
+                  f"window={confirmed['window_seconds']}s sim={confirmed['similarity']:.4f} "
+                  f"best={confirmed['best_similarity']:.4f} margin={confirmed['margin']:.4f} "
+                  f"face={metrics['face_width']}x{metrics['face_height']}px det={metrics['det_score']} "
+                  f"mode={small_face_assist.MODE} confidence={small_face_assist.CONFIDENCE}", flush=True)
+
+            if small_face_assist.EMIT_SIGHTINGS:
+                self._report_known_person(observation, recognition, face, provenance=confirmed)
+
+            return {"decision": "SMALL_FACE_CONFIRMED", "face_id": None,
+                    "reason": reason, "quality": metrics,
+                    "recognition_mode": small_face_assist.MODE,
+                    "recognition_confidence": small_face_assist.CONFIDENCE,
+                    "known_person_uid": confirmed["person_uid"],
+                    "support_count": confirmed["support_count"],
+                    "window_seconds": confirmed["window_seconds"],
+                    "recognition_similarity": confirmed["similarity"]}
+
+        except Exception as exc:  # noqa: BLE001 - the assist must never cost an observation
+            self._counters["small_face_errors"] = self._counters.get("small_face_errors", 0) + 1
+            print(f"[SMALL-FACE] assist failed ({type(exc).__name__}: {exc}) - observation skipped as usual",
+                  flush=True)
+            return None
+
+    def _report_known_person(self, observation, recognition, face=None, provenance=None):
         """
         Hand one sighting to the recognition sink, if one is attached.
 
@@ -1178,7 +1273,21 @@ class FaceIDManager:
             "recognition_status": recognition.status,
             "model": FACE_ID_MODEL_ID,
             "embedding_collection": known_person.COLLECTION,
+            # Provenance travels with EVERY sighting, so "normal" is stated rather than assumed. The
+            # dashboard's ingest reads a fixed key list and ignores the rest, so these are additive and
+            # cannot break the existing contract; they are what distinguishes a low-confidence assist
+            # result in the inference log and in any future dashboard column.
+            "recognition_mode": small_face_assist.NORMAL_MODE,
+            "recognition_confidence": small_face_assist.NORMAL_CONFIDENCE,
         }
+
+        if provenance is not None:
+            payload.update({
+                "recognition_mode": provenance["recognition_mode"],
+                "recognition_confidence": provenance["recognition_confidence"],
+                "support_count": provenance["support_count"],
+                "window_seconds": provenance["window_seconds"],
+            })
 
         if face is not None:
             payload.update(self._sighting_evidence(observation, face,
@@ -1463,6 +1572,8 @@ class FaceIDManager:
         merged["genderage_available"] = self._genderage_available
         for reason, count in self._skip_reasons.items():
             merged[f"skip_{reason}"] = count
+        if small_face_assist.ENABLED:
+            merged.update(small_face_assist.ASSIST.stats())
         return merged
 
     def profiles(self):

@@ -239,9 +239,13 @@ class KnownPersonRecogniser:
         return self._client
 
     # ------------------------------------------------------------- search
-    def search(self, embedding, top_k=2):
+    def search(self, embedding, top_k=2, threshold=None, min_margin=None):
         """
         Best known person for this already-normalised embedding.
+
+        `threshold`/`min_margin` override the module defaults for THIS call only; they exist for the
+        small-face assist path (small_face_assist.py), which asks the same gallery the same question at a
+        deliberately lower, clearly-marked bar. Passing nothing keeps the production 0.50/0.05 exactly.
 
         Returns a Recognition, or None if recognition could not run at all
         (disabled, collection absent, or the lookup failed). None means "no
@@ -266,7 +270,7 @@ class KnownPersonRecogniser:
         try:
             points = self._query(embedding, top_k)
             best, second = self._best_two(points)
-            status, sim, runner_up, margin = decide_known_person(best, second)
+            status, sim, runner_up, margin = decide_known_person(best, second, threshold, min_margin)
         except _CollectionAbsent:
             with self._lock:
                 self.collection_absent += 1

@@ -56,6 +56,35 @@ services:
       KNOWN_PERSON_QDRANT_PORT: "6333"
       KNOWN_PERSON_QDRANT_COLLECTION: zayed_face_known_persons   # written by dashboard enrollment
       KNOWN_PERSON_ALLOW_SHARED_QDRANT: "1"
+      # --- Small-face recognition assist (2026-10-06) ------------------------------------------------
+      # A controlled, reversible relaxation for faces BELOW the 50x50 quality gate: the gallery is asked
+      # again at 0.42 and an answer is believed only after 2 agreeing observations on the same track
+      # inside 15 s. It is KNOWN-PERSON VERIFICATION ONLY - it never mints or updates a FaceIdentity and
+      # never writes the gallery (small_face_assist.py). The NORMAL path above is untouched: >=50x50,
+      # det >= 0.65, similarity >= 0.50, margin >= 0.05. Set ENABLED=false to switch it off completely;
+      # no code change and no rebuild is needed, only a container recreate.
+      SMALL_FACE_ASSIST_ENABLED: "true"
+      SMALL_FACE_THRESHOLD: "0.42"
+      SMALL_FACE_SAMPLE_INTERVAL: "1.0"
+      SMALL_FACE_CONFIRMATION_COUNT: "2"
+      SMALL_FACE_CONFIRMATION_WINDOW: "15"
+      SMALL_FACE_ASSIST_EMIT_SIGHTINGS: "true"
+      # --- Detector input size (2026-10-06) ----------------------------------------------------------
+      # YOLO26-L full-frame input. The existing engine is spatially dynamic (profile min 32, opt 640,
+      # max 1280; batch still capped at 6), so 960 needs NO rebuild and no engine replacement.
+      # Validated end to end on all three cameras: 29.63 fps aggregate, 9.9 fps per camera, 0 prediction
+      # failures, detector batch 16.7 -> 33.8 ms, end-to-end ~40 -> ~57 ms, GPU 18 -> 31 % median
+      # (46 % p95), GPU memory unchanged. Phone detection 21 -> 45 % and laptops 76 -> 88 % on the
+      # labelled set, with no new false positives. Pose runtimes keep their own sizes.
+      # ROLLBACK: set this to "640" and recreate the container. Code default is 640.
+      DETECTOR_IMGSZ: "960"
+      # --- Unattended-object classes (2026-10-09) ----------------------------------------------------
+      # Bags plus laptop and cell phone (inference 7fe9430). Re-validated at 960 / tracker 250 on 74 real
+      # clips: bags identical to before in 74/74, 0 duplicates, phone_use input unchanged, 18/18 laptop
+      # alerts genuine; a small dark item (a key fob) can be reported as "cell phone" (docs 10.7).
+      # ROLLBACK: set "backpack,handbag,suitcase" and recreate - phones then go only to phone_use and
+      # laptops are not tracked, exactly the previous inputs. No code change needed.
+      ABANDON_CLASSES: "backpack,handbag,suitcase,laptop,cell phone"
       # Re-ID (OSNet) - classroom group C101 comes from GET /api/ai/reid-groups/
       REID_PROD_STORE: qdrant
       REID_PROD_QDRANT_HOST: qdrant

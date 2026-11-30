@@ -22,6 +22,7 @@ from test_unattended_episodes import CAM, CAM2, FAR_PERSON, Obj, Scene
 LAPTOP = dict(class_id=63, class_name="laptop")
 OUTLET = [1189, 1222, 1335, 1329]                  # camera_02's floor outlet cover, as detected
 DESK = [1500, 900, 1640, 980]                       # a student's desk spot, nowhere near the fixture
+PANEL = [1700, 1730, 1920, 1935]                    # camera_01's teacher-desk control panel ("always")
 
 
 def thing(box=DESK, conf=0.6, every=1, **kw):
@@ -150,6 +151,36 @@ class FixtureTests(Base):
         self.assertEqual(len(s.alerts), 1, "the box is a fixture of camera_01 only")
 
 
+# ------------------------------------------------------------------------------- "always" fixtures
+class AlwaysFixtureTests(Base):
+    """camera_01, 20-30 Nov 2026: the desk control panel is 'laptop' at 0.53-0.91 - 21 alerts. ZAYED 2026-11-30."""
+    def setUp(self):
+        super().setUp()
+        A.FIXTURES = {CAM: [list(map(float, OUTLET)), list(map(float, PANEL)) + [True]]}
+
+    def test_the_panel_never_alerts_however_sure_the_detector_is(self):
+        for box in ([1736, 1732, 1919, 1933], [1707, 1732, 1840, 1933], [1699, 1730, 1890, 1931]):
+            s, _ = class_then_empty(thing(box=box, conf=0.91))
+            self.assertEqual(s.alerts, [], box)
+            self.assertEqual(self.held(s), [A.HELD_FIXTURE])
+
+    def test_a_laptop_beside_or_over_the_panel_still_alerts(self):
+        for box in ([1450, 1650, 1800, 1944], [1600, 1650, 2000, 1944]):     # IoU 0.16 / 0.38 < 0.5
+            s, _ = class_then_empty(thing(box=box, conf=0.8))
+            self.assertEqual(len(s.alerts), 1, box)
+
+    def test_an_ordinary_fixture_keeps_its_confidence_floor(self):
+        s, _ = class_then_empty(thing(box=OUTLET, conf=0.7))
+        self.assertEqual(len(s.alerts), 1)
+
+    def test_always_is_per_camera(self):
+        s = Scene(cameras=(CAM, CAM2))
+        obj = lambda e: [Obj("O-9", PANEL, confidence=0.9, camera_id=CAM2, **LAPTOP)]
+        s.run(300, objects=obj, persons=lambda t: [FAR_PERSON], camera=CAM2)
+        s.run(200, objects=obj, camera=CAM2)
+        self.assertEqual(len(s.alerts), 1)
+
+
 # ------------------------------------------------------------------------------- the fixtures file
 class FixturesFileTests(unittest.TestCase):
     def write(self, content):
@@ -159,10 +190,18 @@ class FixturesFileTests(unittest.TestCase):
         self.addCleanup(os.remove, path)
         return path
 
-    def test_the_shipped_file_lists_the_two_c102_fittings(self):
+    def test_the_shipped_file_lists_the_three_c102_fittings(self):
         shipped = A.load_fixtures(os.path.join(os.path.dirname(A.__file__), "unattended_fixtures.json"))
-        self.assertEqual(shipped, {"camera_02": [[1189.0, 1222.0, 1335.0, 1329.0]],
+        self.assertEqual(shipped, {"camera_01": [[1700.0, 1730.0, 1920.0, 1935.0, True]],
+                                   "camera_02": [[1189.0, 1222.0, 1335.0, 1329.0]],
                                    "camera_03": [[263.0, 293.0, 323.0, 329.0]]})
+
+    def test_only_a_literal_true_makes_a_fixture_always(self):
+        path = self.write({"cameras": {"camera_01": [{"bbox": [0, 0, 5, 5], "always": True},
+                                                     {"bbox": [0, 0, 6, 6], "always": "yes"},
+                                                     {"bbox": [0, 0, 7, 7]}]}})
+        got = A.load_fixtures(path)["camera_01"]
+        self.assertEqual([A.fixture_always(b) for b in got], [True, False, False])
 
     def test_a_missing_file_means_no_fixtures(self):
         self.assertEqual(A.load_fixtures("/nonexistent/fixtures.json"), {})

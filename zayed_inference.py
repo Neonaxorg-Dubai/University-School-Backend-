@@ -72,7 +72,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ENGINE_DIR = os.getenv("ZAYED_ENGINE_DIR", "/engines/zayed/current")
 ENGINE_PATH = os.path.join(ENGINE_DIR, "yolo26l.engine")
 CONF = float(os.getenv("DETECTION_CONFIDENCE", "0.45"))
-IMG_SIZE = 640
+#: Detector input size for the YOLO26-L engine. The engine is spatially dynamic (profile min 32,
+#: opt 640, max 1280 - batch still capped at 6), so this is a configuration value, not a rebuild.
+#: The default stays 640, the size everything before 2026-10-06 was validated at; production runs
+#: 960 via DETECTOR_IMGSZ in docker-compose.yml. Measured on three cameras at 960: 29.63 fps
+#: aggregate (9.9 per camera), 0 prediction failures, detector batch 16.7 -> 33.8 ms, GPU 18 -> 31 %
+#: median, and phones 21 -> 45 % on the labelled set. POSE sizes are separate and unchanged.
+IMG_SIZE = int(os.getenv("DETECTOR_IMGSZ", "640"))
 TARGET_INFERENCE_FPS = float(os.getenv("TARGET_INFERENCE_FPS", "10.0"))
 SMOOTH_ALPHA = float(os.getenv("SMOOTH_ALPHA", "0.45"))
 MAX_FRAMES_PER_CAMERA = int(os.getenv("MAX_FRAMES_PER_CAMERA", "3"))

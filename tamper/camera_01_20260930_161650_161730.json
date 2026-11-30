@@ -1,0 +1,27 @@
+{
+  "camera": "camera_01",
+  "nvr_track": 101,
+  "timezone": "Asia/Dubai",
+  "requested_start": "2026-09-30 16:16:50",
+  "requested_end": "2026-09-30 16:17:30",
+  "duration_seconds": 40.0,
+  "recorded_segments": [
+    [
+      "2026-09-30 16:16:50",
+      "2026-09-30 16:17:30"
+    ]
+  ],
+  "recorded_seconds": 40.0,
+  "output_file": "camera_01_20260930_161650_161730.mp4",
+  "size_bytes": 21616969,
+  "codec": "h264",
+  "width": 2592,
+  "height": 1944,
+  "fps": 28.0,
+  "actual_duration_seconds": 40.03,
+  "retrieval_status": "success",
+  "source": "zayed_nvr",
+  "nvr_host": "10.12.11.96",
+  "retrieved_at": "2026-10-06 02:41:53",
+  "note": "Offline test footage. Not production data: do not load into PostgreSQL, Qdrant, SeaweedFS or MediaMTX."
+}

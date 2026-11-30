@@ -75,6 +75,8 @@ import queue
 import threading
 import time
 
+import small_face_assist
+
 
 def _bool_env(name, default):
     return os.getenv(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
@@ -498,7 +500,13 @@ class FaceIDAdapter:
                 key = (camera_id, track_id)
 
                 last = self._last_submit.get(key)
-                if last is not None and (now - last) < self.cooldown_seconds:
+                # The normal cadence is unchanged. A track that is CURRENTLY producing sub-gate faces is
+                # additionally eligible every SMALL_FACE_SAMPLE_INTERVAL seconds, because the offline study
+                # showed small-face evidence is largely absent at one sample per 5 s - and the confirmation
+                # rule needs two agreeing looks inside a short window to say anything at all. When the assist
+                # is disabled this is exactly the old comparison.
+                if not small_face_assist.ASSIST.should_sample_fast(
+                        camera_id, track_id, now, last, self.cooldown_seconds):
                     self._stats.skipped_cooldown += 1
                     continue
 

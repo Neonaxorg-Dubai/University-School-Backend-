@@ -140,7 +140,7 @@ def _dashboard_authorised_cameras():
 # REID_STORE/QDRANT_HOST/QDRANT_PORT/QDRANT_COLLECTION.
 # ============================================================
 
-REID_PROD_STORE = os.getenv("REID_PROD_STORE", "memory").strip().lower()
+REID_PROD_STORE = os.getenv("REID_PROD_STORE", "qdrant").strip().lower()
 
 # Defaults to the SAME isolated PoC Qdrant instance (127.0.0.1:6343) the
 # reid_poc/ test suites already use - safe as a Phase-1 default because that

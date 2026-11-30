@@ -120,6 +120,16 @@ import zones
 from cctv import CameraStream
 import dashboard
 
+# REPLAY FIX 2026-10-05: parity with zayed_inference.py:319. evidence.ALARM_EVIDENCE_TYPES
+# ships with the DUBAI event names, and production widens it to the Zayed ones at start-up.
+# This harness imported `evidence` but never did, so a replayed SLEEPING_DETECTED or
+# MOBILE_PHONE_DETECTED reached the dashboard with NO still evidence while the identical live
+# event gets one - the replay was quietly less capable than the thing it is meant to represent.
+evidence.ALARM_EVIDENCE_TYPES.update({
+    phone_use.EVENT_TYPE, sleeping.EVENT_TYPE, evacuation.EVENT_TYPE,
+    "OVERCROWDING_DETECTED",
+})
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # ── configuration ────────────────────────────────────────────────────────────
@@ -222,6 +232,15 @@ def _default_config(camera_id):
         camera_id=camera_id,
         name=camera_id,
         source="",                   # filled in from --clips
+        # REPLAY FIX 2026-10-05: CameraConfig gained rtsp_url/width/height/lines and this
+        # harness was never updated, so BOTH config paths raised TypeError before a single
+        # frame was read. Supplied explicitly rather than defaulted in CameraConfig, because
+        # production must keep failing loudly when the dashboard omits them - it is only the
+        # replay that legitimately has no RTSP url and learns the size from the file.
+        rtsp_url="",
+        width=0,                     # CameraStream fills these in when it probes the clip
+        height=0,
+        lines=[],
         features=dict(ALL_FEATURES),
         zones=[],
         classroom={"classroom_id": camera_id},
@@ -243,6 +262,15 @@ def load_configs(config_path, clip_map):
                 camera_id=entry["camera_id"],
                 name=entry.get("name", entry["camera_id"]),
                 source=clip_map.get(entry["camera_id"], ""),
+                # REPLAY FIX 2026-10-06: the 2026-10-05 fix repaired _default_config but not this
+                # branch, so passing --config still raised TypeError before the first frame -
+                # CameraConfig requires rtsp_url/width/height/lines with no defaults. Same reasoning
+                # as there: production must keep failing loudly when the dashboard omits them, and
+                # only the replay legitimately has no RTSP url and learns the size from the file.
+                rtsp_url="",
+                width=0,                 # CameraStream fills these in when it probes the clip
+                height=0,
+                lines=entry.get("lines", []),
                 features=features,
                 zones=entry.get("zones", []),
                 classroom=entry.get("classroom", {"classroom_id": entry["camera_id"]}),
@@ -394,6 +422,12 @@ class ZayedReplay:
         self.cam_health.set_enabled_cameras(
             {c.camera_id: {k: bool(c.features.get(k)) for k in camera_health.CAMERA_HEALTH_FEATURES}
              for c in camera_configs})
+        # REPLAY FIX 2026-10-09: the manager was built and armed here but its worker thread was
+        # never started and no frame was ever handed to it, so camera_tamper / obstruction /
+        # defocus could not fire in a replay at all - the harness silently lacked an analytic it
+        # advertises. Production does all of this (zayed_inference.py:422 start, :795 observe);
+        # only this harness had been left out. See also the observe() call in process_result().
+        self.cam_health.start()
 
         self.people_ctr    = people_counter.PeopleCounter()
         self.people_ctr.set_enabled_cameras(
@@ -520,6 +554,12 @@ class ZayedReplay:
         frame_id    = meta["frame_id"]
         cd          = self.cam_display[camera_id]
         now         = time.time()
+
+        # REPLAY FIX 2026-10-09: feed camera health, exactly as zayed_inference.py:795 does.
+        # Placed before the detection parse because the health analytics judge the RAW frame and
+        # must run for a camera that has no person analytics armed at all - a tamper-only camera
+        # would otherwise never be sampled. observe() never raises and rate-limits itself.
+        self.cam_health.observe(camera_id, src, observed_at)
 
         # ── detection parse ────────────────────────────────────────────────
         dets, phones = [], []
@@ -889,7 +929,8 @@ class ZayedReplay:
             cv2.destroyAllWindows()
         for closer in (self.reid_inst.close, self.face_inst.close,
                        self.fight_inst.close, self.fall_inst.close,
-                       self.sleep_adapt.close, pose_l960_runtime.shared_l960.close):
+                       self.sleep_adapt.close, self.cam_health.stop,
+                       pose_l960_runtime.shared_l960.close):
             try: closer()
             except Exception as e: log(f"[SHUTDOWN] {e}")
         try: self.event_pipeline.stop()

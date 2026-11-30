@@ -1,6 +1,14 @@
 {
-  "_about": "Fixed fittings that the detector mistakes for belongings (abandoned.py, ZAYED 2026-11-14). An unattended-object episode resting on one of these boxes (IoU >= 0.3, frame pixels of the 2592x1944 main stream) alerts only if the detector was at least ABANDON_FIXTURE_MIN_CONFIDENCE (0.50) sure of it at some point, so a real laptop put on the spot still alerts. Boxes are per camera position: re-check them whenever a camera is moved or re-aimed. Read at inference start.",
+  "_about": "Fixed fittings that the detector mistakes for belongings (abandoned.py, ZAYED 2026-11-14). An unattended-object episode resting on one of these boxes (IoU >= 0.3, frame pixels of the 2592x1944 main stream) alerts only if the detector was at least ABANDON_FIXTURE_MIN_CONFIDENCE (0.50) sure of it at some point, so a real laptop put on the spot still alerts. Boxes are per camera position: re-check them whenever a camera is moved or re-aimed. An entry with \"always\": true (camera_01's desk panel, 2026-11-30) is held at any confidence but must match the box more tightly (IoU >= 0.5). Read at inference start.",
   "cameras": {
+    "camera_01": [
+      {
+        "bbox": [1700, 1730, 1920, 1935],
+        "always": true,
+        "what": "control panel / keypad built into the teacher's desk, bottom right (C102)",
+        "evidence": "'laptop' 0.53-0.91 - as sure as a real laptop, so held at any confidence (\"always\"); 21 alerts 2026-11-20..30, e.g. ZEV-243BD674911542B8, ZEV-0E1EE15B25B043F3; detected boxes x 1699-1736..1840-1921, y 1730-1734..1904-1935"
+      }
+    ],
     "camera_02": [
       {
         "bbox": [1189, 1222, 1335, 1329],
